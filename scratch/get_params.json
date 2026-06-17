@@ -1,0 +1,7 @@
+{
+  "action": "evaluate",
+  "args": {
+    "code": "(() => { const headings = Array.from(document.querySelectorAll('h2, h3')); const paramsHeader = headings.find(h => h.innerText.includes('Parameters')); const apiSchemasHeader = headings.find(h => h.innerText.includes('API Schemas')); let result = ''; if (paramsHeader) { let next = paramsHeader.nextElementSibling; result += '=== Parameters ===\\n'; while (next && next.tagName !== 'H2') { result += next.innerText + '\\n'; next = next.nextElementSibling; } } if (apiSchemasHeader) { let next = apiSchemasHeader.nextElementSibling; result += '=== API Schemas ===\\n'; while (next && next.tagName !== 'H2') { result += next.innerText + '\\n'; next = next.nextElementSibling; } } return result; })()"
+  },
+  "session": "cloudflare-docs"
+}

@@ -1,0 +1,7 @@
+{
+  "action": "evaluate",
+  "args": {
+    "code": "(() => { const spans = Array.from(document.querySelectorAll('span')); const syncInputSpan = spans.find(s => s.innerText.trim() === 'Synchronous Input'); if (syncInputSpan) { syncInputSpan.click(); const preElements = Array.from(document.querySelectorAll('pre')); return preElements.map(p => p.innerText.substring(0, 500)).join('\\n---\\n'); } return 'Span not found'; })()"
+  },
+  "session": "cloudflare-docs"
+}

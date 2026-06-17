@@ -1,0 +1,7 @@
+{
+  "action": "evaluate",
+  "args": {
+    "code": "(() => { const input = document.querySelector('textarea[name=\"q\"]') || document.querySelector('input[name=\"q\"]'); if (input) { input.value = '\"@cf/zai-org/glm-4.7-flash\" OR \"glm-4.7-flash\" thinking OR reasoning OR chat_template_kwargs'; const form = input.closest('form'); if (form) { form.submit(); return 'submitted form'; } return 'found input, no form'; } return 'input not found'; })()"
+  },
+  "session": "cloudflare-docs"
+}

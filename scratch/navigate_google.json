@@ -1,0 +1,8 @@
+{
+  "action": "navigate",
+  "args": {
+    "url": "https://www.google.com",
+    "newTab": false
+  },
+  "session": "cloudflare-docs"
+}

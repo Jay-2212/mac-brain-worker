@@ -1,0 +1,7 @@
+{
+  "action": "evaluate",
+  "args": {
+    "code": "(() => { const el = document.getElementById('API-Schemas') || document.querySelector('[id*=\"api-schemas\"]') || document.querySelector('[id*=\"API-Schemas\"]'); if (el) { return el.parentElement.innerText; } return 'Element with ID API-Schemas not found'; })()"
+  },
+  "session": "cloudflare-docs"
+}

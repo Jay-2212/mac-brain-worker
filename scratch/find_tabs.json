@@ -1,0 +1,7 @@
+{
+  "action": "evaluate",
+  "args": {
+    "code": "(() => { const tabs = []; document.querySelectorAll('button, a, span').forEach(el => { if (el.innerText.includes('Synchronous Input') || el.innerText.includes('Synchronous Output') || el.innerText.includes('Streaming Input')) { tabs.push({ tag: el.tagName, text: el.innerText, id: el.id, class: el.className }); } }); return JSON.stringify(tabs); })()"
+  },
+  "session": "cloudflare-docs"
+}

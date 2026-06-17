@@ -1,0 +1,7 @@
+{
+  "action": "evaluate",
+  "args": {
+    "code": "(() => { const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, button, span, a')); const target = headings.find(h => h.innerText.trim() === 'Synchronous Input'); if (target) { target.click(); let parent = target.parentElement; for (let i = 0; i < 5; i++) { if (parent) { const pre = parent.querySelector('pre'); if (pre) { return pre.innerText; } parent = parent.parentElement; } } return 'Target found, but pre not found'; } return 'Synchronous Input not found'; })()"
+  },
+  "session": "cloudflare-docs"
+}
