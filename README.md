@@ -1,10 +1,13 @@
-# 🧠 mac-brain-worker
+# 🧠 Meridian
 
-[![Deploy Worker](https://github.com/Jay-2212/mac-brain-worker/actions/workflows/deploy.yml/badge.svg)](https://github.com/Jay-2212/mac-brain-worker/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-purple.svg)](https://opensource.org/licenses/MIT)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 
-An advanced **Retrieval-Augmented Generation (RAG) Personal Second Brain** backend, deployed as a Cloudflare Worker using Cloudflare Workflows, D1 Relational Databases, and Vectorize Spaces. It connects your personal Mac files to a secure, private Telegram chatbot.
+An advanced **Retrieval-Augmented Generation (RAG) Personal Second Brain** backend, deployed as a Cloudflare Worker using Cloudflare Workflows, D1 Relational Databases, and Vectorize Spaces. It connects your personal Mac files to a secure, private Telegram chatbot, and shares its index with [mac-orchestrator](https://github.com/Jay-2212/mac-orchestrator), whose local indexer writes into the same backend and whose `vector_search` tool reads back out of it.
+
+Site: [jaybharti.me/meridian](https://jaybharti.me/meridian)
+
+Internally, the Cloudflare resources (worker name, D1 database `mac-brain-db`, Vectorize index `mac-brain-index`) keep their original names since they're bound to a running deployment. Only the public name changed.
 
 ---
 
