@@ -2,9 +2,8 @@ name = "mac-brain-worker"
 main = "src/index.js"
 compatibility_date = "2025-05-26"
 
-[vars]
-# You will set the actual INGEST_TOKEN later via wrangler secret put INGEST_TOKEN
-INGEST_TOKEN = "mac-brain-secret-key-123"
+# INGEST_TOKEN, TELEGRAM_BOT_TOKEN, and AUTHORIZED_USER_ID are set as secrets,
+# not vars: `npx wrangler secret put INGEST_TOKEN` (see README).
 
 [ai]
 binding = "AI"
