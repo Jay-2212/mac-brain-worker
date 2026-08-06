@@ -1,7 +1,0 @@
-{
-  "action": "evaluate",
-  "args": {
-    "code": "(() => { const sections = []; document.querySelectorAll('h1, h2, h3, table, pre').forEach(el => { sections.push({ tag: el.tagName, text: el.innerText }); }); return JSON.stringify(sections); })()"
-  },
-  "session": "cloudflare-docs"
-}

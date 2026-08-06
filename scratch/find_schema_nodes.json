@@ -1,7 +1,0 @@
-{
-  "action": "evaluate",
-  "args": {
-    "code": "(() => { const matches = []; document.querySelectorAll('*').forEach(el => { if (el.tagName !== 'SCRIPT' && el.tagName !== 'STYLE' && el.children.length === 0) { if (el.innerText.includes('properties') || el.innerText.includes('required') || el.innerText.includes('schema')) { matches.push({ tag: el.tagName, text: el.innerText.substring(0, 100) }); } } }); return JSON.stringify(matches); })()"
-  },
-  "session": "cloudflare-docs"
-}

@@ -1,6 +1,12 @@
 node_modules/
 .wrangler/
-.devvars
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
 dist/
 *.log
 .DS_Store
+scratch/
+sync-input.json
+sync-output.json
+coverage/

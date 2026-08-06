@@ -1,0 +1,24 @@
+# Copy this file to .dev.vars and fill in real values for local `wrangler dev`.
+# .dev.vars is gitignored — never commit real secrets.
+#
+# In production these are set with `wrangler secret put <NAME>`, not committed
+# to wrangler.toml (see README.md and SECURITY.md).
+
+# Bearer token your local indexer / MCP server / scripts use to authenticate
+# to /ingest, /delete-file, /search, /search-vector, /diagnostics, /logs.
+# Generate a long random value, e.g.: openssl rand -hex 32
+INGEST_TOKEN=
+
+# Telegram Bot API token from @BotFather.
+TELEGRAM_BOT_TOKEN=
+
+# The numeric Telegram user ID of the single authorized owner. Only messages
+# from this user ID are processed; everyone else is silently ignored.
+AUTHORIZED_USER_ID=
+
+# Optional but recommended: a random string used to validate Telegram's
+# `X-Telegram-Bot-Api-Secret-Token` header on /webhook, so the endpoint only
+# accepts requests that came from Telegram's servers with this secret set on
+# your webhook (see SECURITY.md for the setWebhook call). If unset, this
+# check is skipped and existing deployments keep working unchanged.
+TELEGRAM_WEBHOOK_SECRET=

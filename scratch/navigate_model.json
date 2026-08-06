@@ -1,8 +1,0 @@
-{
-  "action": "navigate",
-  "args": {
-    "url": "https://developers.cloudflare.com/workers-ai/models/deepseek-r1-distill-qwen-32b/",
-    "newTab": false
-  },
-  "session": "cloudflare-docs"
-}

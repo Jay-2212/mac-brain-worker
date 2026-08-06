@@ -14,3 +14,8 @@ CREATE TABLE IF NOT EXISTS message_logs (
   error TEXT                         -- Error description if FAILED
 );
 
+-- See migrations/0001_add_indexes.sql for the rationale. Included here too
+-- so a fresh install (running this file alone) gets them from the start.
+CREATE INDEX IF NOT EXISTS idx_documents_path ON documents(path);
+CREATE INDEX IF NOT EXISTS idx_message_logs_timestamp ON message_logs(timestamp);
+

@@ -136,7 +136,7 @@ The agent has access to 5 search tools plus a respond action:
 | `vectorSearch(query)` | Semantic embedding search (top 12) | Finding relevant files by topic/concept |
 | `filePathSearch(term)` | SQL wildcard search on file paths | Finding documents by name ("viva", "hospice") |
 | `keywordSearch(term)` | SQL wildcard search inside text | Finding specific terms in content |
-| `fetchFileContent(path)` | Read full file content (up to 25KB) | Reading entire documents for complete context |
+| `fetchFileContent(path)` | Read full file content (up to 50,000 characters) | Reading entire documents for complete context |
 | `searchFileContent(path, term)` | Search within a specific file for keyword | Pinpointing data in large spreadsheets/CSVs |
 | `respond(answer)` | Deliver final answer | When the agent has enough data |
 
@@ -256,3 +256,104 @@ If you are an AI assistant working on this repository, please follow these guide
 * **Lazy Model Loading:** The local `indexer.py` script checks if there are new or modified files *before* loading the heavy 400MB `SentenceTransformer` model into RAM. If 0 changes are found, it exits instantly. Preserve this lazy-loading mechanism.
 * **Security Header Validation:** All write/search endpoints (`/ingest`, `/search`) must validate the `Authorization: Bearer ${env.INGEST_TOKEN}` header. Never bypass this security check.
 * **MCP Server Authorization:** The local MCP server (`automac_mcp.py`)'s `vector_search` tool queries the Cloudflare Worker `/search` endpoint and must authenticate with the same `INGEST_TOKEN` passed in the `Authorization: Bearer <token>` header (loaded from the environment or `~/.config/mac-orchestrator/config.json`).
+
+---
+
+## 10. Reproducibility & Security Hardening Pass (2026-08-06)
+
+This section records a maintenance pass that made the repo testable and
+closed several security gaps. Read this before touching `src/`.
+
+**Module split.** `src/index.js` previously held both the `fetch` handler
+and the `BrainQueryWorkflow` class. It now only holds the Workflow class
+(which needs the `cloudflare:workers` runtime import) plus
+`export { default } from './handlers.js'`. All route logic, validation,
+auth, and helper functions moved to `src/handlers.js`, which has **no**
+`cloudflare:` imports so it can be unit tested under plain Node/Vitest
+without `@cloudflare/vitest-pool-workers` or workerd. If you add a new
+route or helper, put it in `handlers.js` unless it specifically needs
+`WorkflowEntrypoint`.
+
+**Auth.** `isAuthorized()` in `handlers.js` now: (1) fails closed if
+`INGEST_TOKEN` is unset — the old `authHeader !== \`Bearer ${env.INGEST_TOKEN}\`` check
+would authenticate the literal string `Bearer undefined` if the secret was
+missing; (2) does a constant-time comparison; (3) rejects an empty bearer
+token. Use `isAuthorized(request, env)` for any new authenticated route,
+don't reimplement the header check inline.
+
+**Validation.** `handlers.js` exports `LIMITS` (batch size, chunk text
+length, vector dimension, topK, logs limit, webhook body size, etc.) and
+`isValidVector()` / `parseJsonBody()` / `clampInt()` helpers. `/ingest` and
+`/search-vector` now reject vectors that aren't exactly 768 finite numbers
+*before* calling Vectorize. `/logs?limit=` and `/search-vector` `topK` are
+clamped instead of trusted directly (a non-numeric `limit` used to produce
+`LIMIT NaN`).
+
+**Error responses.** Routes no longer return `e.message` / raw provider
+errors to the client. `console.error` still gets full detail server-side;
+HTTP responses get a generic `{ "error": "..." }`. `ValidationError` (in
+`handlers.js`) is the one exception — its messages are hand-written and
+safe to expose.
+
+**D1/Vectorize ordering.** `/ingest` now writes D1 *before* Vectorize
+(previously the reverse). A D1 write is idempotent
+(`ON CONFLICT DO UPDATE`); doing it first means a failure never leaves a
+Vectorize entry with no corresponding D1 row (which would previously
+surface in `topK` results and resolve to nothing).
+
+**Telegram file ingestion idempotency.** `handleFileIngestion` now derives
+the document id as `tg-${chatId}-${messageId}` (was `tg-${Date.now()}`), so
+a redelivered Telegram update upserts the same row instead of creating a
+duplicate document on retry.
+
+**Telegram security.** Unauthorized senders get a bare `200 OK` — the old
+code replied `"Unauthorized access. Your userId is ${userId}."`, which is
+exactly the kind of identifying-info leak the threat model rules out. The
+full webhook payload is no longer logged (was `console.log(JSON.stringify(payload))`,
+which put raw message text into Cloudflare's logs). An optional
+`TELEGRAM_WEBHOOK_SECRET` env var, when set, is validated against Telegram's
+`X-Telegram-Bot-Api-Secret-Token` header; unset, it's skipped, so this is
+backward compatible with the existing deployment until someone opts in via
+`setWebhook`'s `secret_token` param (see `SECURITY.md`).
+
+**Workflow prompt bound.** Agent-loop `history` is now passed through
+`capHistory()` after every append, capping total history to
+`LIMITS.MAX_HISTORY_CHARS` by dropping the oldest entries — previously
+history could grow unboundedly across up to 7 iterations with no cap on
+total size (only a 12,000-char-per-entry cap existed, which is now 6,000
+via `LIMITS.MAX_ACTION_RESULT_CHARS`).
+
+**Schema.** `migrations/0001_add_indexes.sql` adds
+`idx_documents_path` and `idx_message_logs_timestamp` — both existing query
+patterns (`WHERE path = ?`, `ORDER BY timestamp DESC LIMIT ?`) had no
+supporting index. `schema.sql` includes them too so fresh installs get them
+without a migration step. Existing deployments (including the maintainer's)
+must run the migration once.
+
+**Known leftover risk — leaked token in git history.** Earlier commits
+included a `scratch/` directory of unrelated local scripts hardcoding a
+bearer token value and the worker's URL. It's been removed from tracking
+(`git rm --cached` + `.gitignore`), but it's still in git history on the
+public repo — history was not rewritten (would require a force-push, out of
+scope for an autonomous pass). **The `INGEST_TOKEN` must be rotated** via
+`wrangler secret put INGEST_TOKEN`; see `SECURITY.md` for details. This is
+the single most important follow-up.
+
+**Testing.** `test/handlers.test.js` covers auth failure paths, malformed
+JSON, method/route validation, vector-dimension rejection, D1-before-Vectorize
+ordering, ingest idempotency, delete-file consistency, topK/limit clamping,
+secret redaction, and Telegram authorization/secret-token behavior, all
+against hand-rolled mock bindings in `test/mocks.js`.
+
+`test/workflow.test.js` covers `BrainQueryWorkflow` by aliasing
+`cloudflare:workers` to a two-line stub (`test/stubs/cloudflare-workers.js`,
+wired up in `vitest.config.js`) so `src/index.js` loads under plain Node, and
+by passing a fake `step.do` that invokes its callback inline. This verifies
+control flow and side effects (the loop terminates immediately on `respond`,
+never exceeds `MAX_STEPS=7` reasoning iterations, and failures log `FAILED`
+with a redacted message rather than leaking `err.message` to Telegram or D1)
+— it does **not** exercise Cloudflare's actual step-persistence/retry engine
+(hibernation, at-least-once re-execution of a step, real backoff timing). If
+that becomes a concern, `@cloudflare/vitest-pool-workers` is the tool for it;
+this stub-based approach was chosen to stay fast and dependency-light for a
+single-user project.

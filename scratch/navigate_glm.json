@@ -1,8 +1,0 @@
-{
-  "action": "navigate",
-  "args": {
-    "url": "https://developers.cloudflare.com/workers-ai/models/glm-4.7-flash/",
-    "newTab": false
-  },
-  "session": "cloudflare-docs"
-}

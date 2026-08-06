@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# No Cloudflare account access is used or required — this workflow never
+# deploys. `wrangler deploy --dry-run` only validates that the Worker
+# bundles and wrangler.toml parses; it doesn't need CLOUDFLARE_API_TOKEN.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies (from lockfile)
+        run: npm ci
+
+      - name: Typecheck / syntax validation
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Wrangler dry-run (no deploy, no account access)
+        run: npm run dry-run
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+
+      - name: Scan for tracked secrets
+        run: |
+          if git grep -nEI "mac-brain-secret-key-123|[0-9]{9,10}:[A-Za-z0-9_-]{35}" -- . ':!*.md' ':!.github/workflows/ci.yml' 2>/dev/null; then
+            echo "Potential committed secret found — see matches above."
+            exit 1
+          fi
+          echo "No known-bad secret patterns found in tracked files."

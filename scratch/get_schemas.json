@@ -1,7 +1,0 @@
-{
-  "action": "evaluate",
-  "args": {
-    "code": "(() => { const schemas = []; document.querySelectorAll('pre, code').forEach(el => { if (el.innerText.includes('schema') || el.innerText.includes('{') || el.innerText.includes('max_tokens')) { schemas.push(el.innerText); } }); return JSON.stringify(schemas); })()"
-  },
-  "session": "cloudflare-docs"
-}

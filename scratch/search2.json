@@ -1,7 +1,0 @@
-{
-  "action": "evaluate",
-  "args": {
-    "code": "(() => { const input = document.querySelector('textarea[name=\"q\"]') || document.querySelector('input[name=\"q\"]'); if (input) { input.value = 'site:developers.cloudflare.com/workers-ai \"deepseek-r1\" OR \"reasoning_effort\"'; const form = input.closest('form'); if (form) { form.submit(); return 'submitted form'; } return 'found input, no form'; } return 'input not found'; })()"
-  },
-  "session": "cloudflare-docs"
-}

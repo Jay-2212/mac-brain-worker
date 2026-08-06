@@ -1,7 +1,0 @@
-{
-  "action": "evaluate",
-  "args": {
-    "code": "(() => { const headings = Array.from(document.querySelectorAll('h2, h3')); const apiSchemasHeader = headings.find(h => h.innerText.includes('API Schemas')); if (apiSchemasHeader) { return apiSchemasHeader.parentElement.innerText; } return 'API Schemas header not found'; })()"
-  },
-  "session": "cloudflare-docs"
-}

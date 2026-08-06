@@ -1,7 +1,0 @@
-{
-  "action": "evaluate",
-  "args": {
-    "code": "(() => { const elements = Array.from(document.querySelectorAll('pre, code, div')); const schemaEl = elements.find(el => (el.innerText.includes('\"reasoning_effort\"') || el.innerText.includes('reasoning_effort:')) && el.innerText.length < 5000); if (schemaEl) { return schemaEl.innerText; } return 'Not found'; })()"
-  },
-  "session": "cloudflare-docs"
-}
