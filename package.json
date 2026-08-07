@@ -11,9 +11,10 @@
   "scripts": {
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "node --check src/index.js && node --check src/handlers.js",
+    "typecheck": "node --check src/index.js && node --check src/handlers.js && node --check scripts/live-smoke.mjs",
     "dry-run": "wrangler deploy --dry-run --outdir=dist",
-    "dev": "wrangler dev"
+    "dev": "wrangler dev",
+    "smoke:live": "node scripts/live-smoke.mjs"
   },
   "devDependencies": {
     "vitest": "4.1.10",

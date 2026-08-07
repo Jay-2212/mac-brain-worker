@@ -37,10 +37,23 @@ jobs:
         env:
           WRANGLER_SEND_METRICS: 'false'
 
-      - name: Scan for tracked secrets
+      - name: Scan for tracked secrets and leaked resource identifiers
         run: |
-          if git grep -nEI "mac-brain-secret-key-123|[0-9]{9,10}:[A-Za-z0-9_-]{35}" -- . ':!*.md' ':!.github/workflows/ci.yml' 2>/dev/null; then
+          # SECURITY.md intentionally names the historical placeholder token
+          # value (see its "Known historical exposure" section) — that's a
+          # reviewed, expected exception, not a gap in the scan. Every other
+          # tracked file, including all other *.md docs, is scanned.
+          if git grep -nEI "mac-brain-secret-key-123|[0-9]{9,10}:[A-Za-z0-9_-]{35}" -- . ':!SECURITY.md' ':!.github/workflows/ci.yml' 2>/dev/null; then
             echo "Potential committed secret found — see matches above."
             exit 1
           fi
-          echo "No known-bad secret patterns found in tracked files."
+          # wrangler.toml intentionally holds this deployment's real D1
+          # database ID (see README's "Configure your own instance" section);
+          # wrangler.toml.example and every other tracked file must not
+          # contain anything UUID-shaped (D1 database IDs, Vectorize/Workers
+          # resource IDs) at all.
+          if git grep -nEI '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' -- . ':!SECURITY.md' ':!.github/workflows/ci.yml' ':!wrangler.toml' ':!worker-configuration.d.ts' 2>/dev/null; then
+            echo "Potential leaked Cloudflare resource ID (UUID-shaped) found outside wrangler.toml — see matches above."
+            exit 1
+          fi
+          echo "No known-bad secret patterns or leaked resource IDs found in tracked files."

@@ -187,7 +187,7 @@ deployment.
 ```bash
 npm install       # installs pinned dev dependencies from package-lock.json
 npm test          # unit tests (Vitest) against mocked D1/Vectorize/AI/Workflow bindings
-npm run typecheck # node --check syntax validation of src/*.js
+npm run typecheck # node --check syntax validation of src/*.js and scripts/*.mjs
 npm run dry-run   # wrangler deploy --dry-run — validates bundling/config, deploys nothing
 git diff --check  # whitespace-error check
 ```
@@ -195,17 +195,64 @@ git diff --check  # whitespace-error check
 Tests run against `src/handlers.js` (HTTP routes) and `src/index.js`
 (`BrainQueryWorkflow`, loaded via a `cloudflare:workers` test stub) with
 hand-rolled mock bindings — no Cloudflare account, network access, or real
-Worker runtime required. See `test/mocks.js` for what's mocked and
-`CONTRIBUTING.md` for expectations on new tests. CI
-(`.github/workflows/ci.yml`) runs typecheck, tests, the dry-run, and a
-tracked-secret scan on every push, without touching a real Cloudflare
-account.
+Worker runtime required. See `test/mocks.js` for what's mocked,
+`test/contracts.test.js` for the spec-mapped operational-verification
+checklist (unauthenticated access, malformed auth, generic error responses,
+secret redaction, pre-provider-call validation, webhook identifier leakage,
+and example-config hygiene), and `CONTRIBUTING.md` for expectations on new
+tests.
 
-A green test/typecheck/dry-run run does not prove that Cloudflare bindings,
-secrets, Telegram webhooks, or provider quotas are configured correctly for
-a live deployment — exercise ingestion, deletion, search, diagnostics, the
-Telegram authorization path, and complex-file fallback against a real test
-deployment before sending real documents.
+**What CI proves** (`.github/workflows/ci.yml`, on every push, no Cloudflare
+account access): the pinned dependency tree installs from the lockfile,
+`src/*.js` and `scripts/*.mjs` parse, all unit tests pass, the Worker still
+bundles under `wrangler deploy --dry-run`, and a tracked-file scan finds
+neither the historical leaked-token pattern nor a Telegram-bot-token-shaped
+string anywhere except `SECURITY.md`'s deliberate historical mention, nor a
+UUID-shaped Cloudflare resource ID anywhere except `wrangler.toml`'s expected
+real D1 database ID (both scans also skip the workflow file itself, to avoid
+matching its own pattern text; the UUID scan also skips the generated
+`worker-configuration.d.ts`).
+
+**What the local mocks prove**: that `src/handlers.js` and
+`BrainQueryWorkflow` satisfy the exact D1/Vectorize/Workers AI/Workflow call
+shapes encoded in `test/mocks.js` — auth fails closed, size/vector/batch
+limits reject bad input before those calls happen, D1 is written before
+Vectorize, Telegram file ingestion is idempotent, and errors are redacted.
+They do **not** prove that a real D1 database, Vectorize index, or Workers AI
+model behaves identically to the mock, that account quotas or plan limits
+are sufficient, or that the actual bundled Worker runs correctly under
+`workerd`.
+
+**What a human operator must verify against a real deployment** (no
+substitute in this repository for any of these):
+
+1. Apply `schema.sql` (and `migrations/0001_add_indexes.sql` for upgrades) to
+   a real D1 database, and set all four secrets with `wrangler secret put`.
+2. `npx wrangler deploy`, then optionally run the read-only live smoke check
+   against that deployment:
+   ```bash
+   MERIDIAN_LIVE_BASE_URL=https://<your-worker>.workers.dev \
+   MERIDIAN_LIVE_INGEST_TOKEN=<your INGEST_TOKEN> \
+   npm run smoke:live
+   ```
+   `scripts/live-smoke.mjs` requires both variables explicitly (never reads
+   checked-in values, never prints them or the base URL), defaults to doing
+   nothing if they're unset, and only performs read-only checks — it never
+   ingests, deletes, sends a Telegram message, or writes to D1/Vectorize.
+   See the comments at the top of that file for exactly what each check does
+   and does not prove (in particular, its `/webhook` probe only proves the
+   endpoint is reachable and doesn't error, not that the webhook secret or
+   sender-authorization checks are correctly configured).
+3. Register the real Telegram webhook (see SECURITY.md for the
+   `secret_token` call) and send one real message end-to-end to confirm the
+   agent pipeline, Workers AI models, and Telegram replies actually work.
+4. Exercise ingestion, deletion, search, and complex-file fallback against
+   that real deployment before sending real documents.
+5. If this deployment's history ever matched the pattern described in
+   SECURITY.md's "Known historical exposure" section, rotate `INGEST_TOKEN`
+   using the procedure documented there. That rotation is an operator action
+   against a live Cloudflare account — nothing in this repository can verify
+   whether it has been done for any given deployment.
 
 ## Limitations and operational notes
 
