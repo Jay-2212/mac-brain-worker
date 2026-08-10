@@ -1,6 +1,7 @@
 name = "mac-brain-worker"
 main = "src/index.js"
 compatibility_date = "2025-05-26"
+account_id = "897b24f4afbfc209a91e52eae9007b0d"
 
 # INGEST_TOKEN, TELEGRAM_BOT_TOKEN, and AUTHORIZED_USER_ID are set as secrets,
 # not vars: `npx wrangler secret put INGEST_TOKEN` (see README).
