@@ -166,6 +166,36 @@ describe('Core Worker routes', () => {
     expect(observedPending).toEqual(['pending', 'pending']);
   });
 
+  it('returns a safe D1 provider error when reconciliation D1 fails', async () => {
+    const { env, calls } = createEnv({ coreOptions: { firstFailure: true } });
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => warnings.push(args);
+    try {
+      const response = await handleRequest(new Request('https://core.test/api/v1/sources/reconcile/begin', authorizedInit({
+        sourceId: 'source-123', generation: 'generation-a', relativePath: 'notes/brief.md', expectedChunks: 1,
+      })), env);
+      expect(response.status).toBe(502);
+      expect(await jsonResponse(response)).toEqual({ error: { code: 'PROVIDER_ERROR', message: 'Provider operation failed.' } });
+      expect(calls).toEqual([]);
+      expect(JSON.stringify(warnings)).toContain('D1');
+      expect(JSON.stringify(warnings)).not.toContain('raw body');
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  it('returns a safe D1 provider error when reconciliation has no D1 binding', async () => {
+    const { env, calls } = createEnv();
+    delete env.DB;
+    const response = await handleRequest(new Request('https://core.test/api/v1/sources/reconcile/commit', authorizedInit({
+      sourceId: 'source-123', generation: 'generation-a',
+    })), env);
+    expect(response.status).toBe(502);
+    expect(await jsonResponse(response)).toEqual({ error: { code: 'PROVIDER_ERROR', message: 'Provider operation failed.' } });
+    expect(calls).toEqual([]);
+  });
+
   it('does not call providers or misclassify a staging D1 failure as Workers AI', async () => {
     const { env, calls, state } = createEnv({ coreOptions: { appendFailure: true } });
     const warnings = [];
@@ -335,6 +365,37 @@ describe('Core Worker routes', () => {
     const failedBody = await jsonResponse(failedResponse);
     expect(failedBody.components.d1).toMatchObject({ ok: false, code: 'PROVIDER_ERROR' });
     expect(JSON.stringify(failedBody)).not.toContain('raw body');
+    expect(failed.calls.some((call) => call.provider === 'Vectorize' && call.operation === 'describe')).toBe(true);
+    expect(failed.calls.some((call) => call.provider === 'AI' && call.operation === 'run')).toBe(true);
+
+    const unavailable = createEnv();
+    delete unavailable.env.DB;
+    const unavailableResponse = await handleRequest(new Request('https://core.test/diagnostics', authorizedInit(undefined, 'GET')), unavailable.env);
+    expect(unavailableResponse.status).toBe(200);
+    const unavailableBody = await jsonResponse(unavailableResponse);
+    expect(unavailableBody.components).toMatchObject({
+      d1: { ok: false, code: 'PROVIDER_ERROR' },
+      migrations: { ok: false, code: 'PROVIDER_ERROR' },
+      cleanup: { ok: false, pending: 0, code: 'PROVIDER_ERROR' },
+    });
+    expect(unavailable.calls.some((call) => call.provider === 'Vectorize' && call.operation === 'describe')).toBe(true);
+    expect(unavailable.calls.some((call) => call.provider === 'AI' && call.operation === 'run')).toBe(true);
+  });
+
+  it('reports the exact cleanup pending count beyond the cleanup batch limit', async () => {
+    const { env, state } = createEnv();
+    for (let index = 0; index < 1001; index += 1) {
+      const vectorId = index.toString(16).padStart(64, '0');
+      state.cleanup.set(vectorId, {
+        vector_id: vectorId, source_id: 'source-123', generation: 'generation-a', ordinal: index,
+        state: 'queued', attempts: 0, last_error: null, created_at: `cleanup-${index.toString().padStart(4, '0')}`,
+      });
+    }
+    const response = await handleRequest(new Request('https://core.test/diagnostics', authorizedInit(undefined, 'GET')), env);
+    expect(response.status).toBe(200);
+    const body = await jsonResponse(response);
+    expect(body.components.cleanup).toEqual({ ok: true, pending: 1001 });
+    expect(JSON.stringify(body)).not.toContain('vector_id');
   });
 
   it('returns a bounded snippet and never echoes a token-bearing query on success', async () => {

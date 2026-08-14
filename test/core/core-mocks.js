@@ -10,6 +10,7 @@ export function createCoreMockEnv(options = {}) {
     batchFailureAt: options.batchFailureAt ?? null,
     appendFailure: options.appendFailure ?? false,
     allFailure: options.allFailure ?? false,
+    firstFailure: options.firstFailure ?? false,
   };
 
   function key(sourceId, generation) {
@@ -31,6 +32,7 @@ export function createCoreMockEnv(options = {}) {
       _args: args,
       async first() {
         state.calls.push({ method: 'first', sql, args });
+        if (state.firstFailure) throw new Error('simulated D1 first failure with raw body');
         if (normalized.includes('FROM CORE_RUNTIME_STATE')) {
           const row = state.runtime.get(args[0]);
           return row ? { key: args[0], value: row } : null;
@@ -46,6 +48,14 @@ export function createCoreMockEnv(options = {}) {
         }
         if (normalized.includes('FROM DOCUMENT_CHUNKS') && !normalized.includes('FROM DOCUMENT_CHUNKS C')) {
           return state.chunks.get(chunkKey(args[0], args[1], args[2])) ?? null;
+        }
+        if (normalized.includes('FROM VECTOR_CLEANUP') && normalized.includes('COUNT(*)')) {
+          const rows = [...state.cleanup.values()];
+          return {
+            total: rows.length,
+            pending: rows.filter((row) => row.state === 'queued' || row.state === 'retry').length,
+            purged: rows.filter((row) => row.state === 'purged').length,
+          };
         }
         throw new Error(`mock D1: unhandled first query: ${sql}`);
       },

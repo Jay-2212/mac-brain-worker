@@ -323,6 +323,21 @@ export function createCoreStore(env) {
     ).all()).results ?? [];
   }
 
+  async function getCleanupCounts() {
+    const row = await query(db,
+      `SELECT
+         COUNT(*) AS total,
+         SUM(CASE WHEN state IN ('queued', 'retry') THEN 1 ELSE 0 END) AS pending,
+         SUM(CASE WHEN state = 'purged' THEN 1 ELSE 0 END) AS purged
+       FROM vector_cleanup`,
+    ).first();
+    return {
+      total: Number(row?.total ?? 0),
+      pending: Number(row?.pending ?? 0),
+      purged: Number(row?.purged ?? 0),
+    };
+  }
+
   async function recordCleanupResult(input) {
     if (!input || typeof input.vectorId !== 'string' || !/^[0-9a-f]{64}$/.test(input.vectorId)) fail('VALIDATION_ERROR', 'Invalid vector ID.', 400);
     const state = input.ok === true ? 'purged' : 'retry';
@@ -346,6 +361,7 @@ export function createCoreStore(env) {
     purgeAll,
     preparePurge,
     listCleanupBatch,
+    getCleanupCounts,
     recordCleanupResult,
   };
 }

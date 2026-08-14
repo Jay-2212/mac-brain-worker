@@ -1,6 +1,11 @@
 import { requireCoreAuth } from './auth.js';
 import { API_VERSION, CORE_PROFILE, RELEASE_VERSION } from './contract.js';
-import { CoreError, errorResponse, safeLogProviderFailure } from './errors.js';
+import {
+  classifyProviderError,
+  CoreError,
+  errorResponse,
+  safeLogProviderFailure,
+} from './errors.js';
 import { CORE_MANIFEST } from './manifest.js';
 import { createCoreStore } from './storage.js';
 import {
@@ -35,6 +40,16 @@ function fail(code, message, status = 400) {
   throw new CoreError(code, message, status);
 }
 
+async function callD1(operation, callback) {
+  try {
+    return await callback();
+  } catch (error) {
+    if (error instanceof CoreError) throw error;
+    safeLogProviderFailure('D1', operation, error);
+    throw classifyProviderError('D1', operation, error);
+  }
+}
+
 async function parseBody(request) {
   const contentLength = Number(request.headers.get('content-length'));
   if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) fail('VALIDATION_ERROR', 'Request body is too large.');
@@ -54,8 +69,9 @@ async function parseBody(request) {
 function storeFor(env) {
   try {
     return createCoreStore(env);
-  } catch {
-    throw new CoreError('INTERNAL_ERROR', 'Internal server error.', 500);
+  } catch (error) {
+    safeLogProviderFailure('D1', 'query', error);
+    throw classifyProviderError('D1', 'query', error);
   }
 }
 
@@ -111,8 +127,8 @@ async function diagnostics(env) {
   }
   try {
     if (!store) throw new Error('D1 unavailable.');
-    const cleanup = await store.listCleanupBatch(1000);
-    components.cleanup = { ok: true, pending: cleanup.length };
+    const cleanup = await store.getCleanupCounts();
+    components.cleanup = { ok: true, pending: cleanup.pending };
   } catch (error) {
     if (components.d1.ok) safeLogProviderFailure('D1', 'query', error);
     components.d1 = { ok: false, code: 'PROVIDER_ERROR' };
@@ -162,9 +178,9 @@ async function protectedRequest(request, env, pathname, url) {
 
   if (pathname === ROUTES.reconcile || pathname.startsWith(`${ROUTES.reconcile}/`)) {
     const action = routeAction(pathname, body);
-    if (action === 'begin') return json(await store.beginVersion(body));
-    if (action === 'commit') return json(await store.commitVersion(body));
-    if (action === 'cancel') return json(await store.cancelVersion(body));
+    if (action === 'begin') return json(await callD1('upsert', () => store.beginVersion(body)));
+    if (action === 'commit') return json(await callD1('upsert', () => store.commitVersion(body)));
+    if (action === 'cancel') return json(await callD1('upsert', () => store.cancelVersion(body)));
     fail('VALIDATION_ERROR', 'Invalid reconciliation action.');
   }
   if (pathname === ROUTES.ingest) return json(await ingestChunks(store, env.AI, env.VECTOR_INDEX, body));
