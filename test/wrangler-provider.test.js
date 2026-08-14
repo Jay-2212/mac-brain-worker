@@ -191,6 +191,22 @@ describe('Wrangler provider adapter', () => {
     expect(calls.some(({ args }) => args[0] === 'secret')).toBe(false);
   });
 
+  it('preserves a custom migration directory descriptor', async () => {
+    const { calls, runner } = makeRunner();
+    const provider = createWranglerProvider({ runner, profile: 'meridian' });
+
+    const result = await provider.applyMigrations({
+      databaseName: 'meridian-d1-tx-001',
+      schemaPath: 'schema/custom.sql',
+      migrationsDir: 'custom/migrations',
+      configPath: 'candidate.jsonc',
+    });
+
+    expect(result).toEqual({ state: 'applied', applied: ['schema/custom.sql', 'custom/migrations'] });
+    expect(calls.some(({ args }) => args[0] === 'd1' && args[1] === 'execute' && args.includes('schema/custom.sql'))).toBe(true);
+    expect(calls.some(({ args }) => args[0] === 'd1' && args[1] === 'migrations' && args.includes('meridian-d1-tx-001'))).toBe(true);
+  });
+
   it('uploads and deploys a version without stable tags', async () => {
     const { calls, runner } = makeRunner();
     const provider = createWranglerProvider({ runner, profile: 'meridian' });

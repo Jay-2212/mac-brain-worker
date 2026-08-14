@@ -44,12 +44,13 @@ function clone(value) {
 }
 
 class FakeProvider {
-  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true, atomicWorkerReservation = true, migrationRetrySafe = false, migrationState = 'applied', migrationApplied = null, deleteNoOp = false, deleteReplacement = null } = {}) {
+  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true, atomicWorkerReservation = true, migrationRetrySafe = false, migrationState = 'applied', migrationApplied = null, observedWorkerName = null, deleteNoOp = false, deleteReplacement = null } = {}) {
     this.failAt = failAt;
     this.vectorizeAttributesDrift = vectorizeAttributesDrift;
     this.migrationRetrySafe = migrationRetrySafe;
     this.migrationState = migrationState;
     this.migrationApplied = migrationApplied;
+    this.observedWorkerName = observedWorkerName;
     this.deleteNoOp = deleteNoOp;
     this.deleteReplacement = deleteReplacement;
     this.calls = [];
@@ -156,10 +157,10 @@ class FakeProvider {
     return { versionId, state: 'deployed' };
   }
 
-  async inspectCandidate({ versionId, configPath }) {
+  async inspectCandidate({ workerName, versionId, configPath }) {
     this.calls.push('inspect-candidate');
     this.configPaths.push({ operation: 'inspect-candidate', configPath });
-    return { versionId, state: 'observed' };
+    return { workerName: this.observedWorkerName || workerName, versionId, state: 'observed' };
   }
 
   async deleteD1ByProviderId({ name, providerId }) {
@@ -402,6 +403,29 @@ describe('transactional provisioning', () => {
     }))).rejects.toMatchObject({ code: 'validation_result_invalid' });
     expect(JSON.stringify(store.get())).not.toContain('secret-value');
     expect(JSON.stringify(store.get())).not.toContain('details');
+  });
+
+  it('does not mark an incomplete or failed validation as validated', async () => {
+    const provider = new FakeProvider();
+    const pending = await provision(options(provider, memoryStore(), 'tx-pending-validation-001', {
+      validationRunner: async () => ({ complete: true, checks: [] }),
+    }));
+    expect(pending.ledger.state).toBe('candidate_deployed');
+    expect(pending.ledger.validation.state).toBe('pending_acceptance');
+
+    const failed = await provision(options(new FakeProvider(), memoryStore(), 'tx-failed-validation-001', {
+      validationRunner: async () => ({ complete: true, checks: [{ name: 'auth-negative', status: 'failed' }] }),
+    }));
+    expect(failed.ledger.state).toBe('candidate_deployed');
+    expect(failed.ledger.validation.state).toBe('pending_acceptance');
+  });
+
+  it('fails closed when post-deploy inspection returns a different Worker name', async () => {
+    const provider = new FakeProvider({ observedWorkerName: 'another-worker' });
+    const store = memoryStore();
+
+    await expect(provision(options(provider, store, 'tx-observed-worker-mismatch-001'))).rejects.toMatchObject({ code: 'candidate_identity_mismatch' });
+    expect(store.get().state).toBe('failed');
   });
 
   it('does not adopt or delete a resource after an interrupted unrecorded create', async () => {

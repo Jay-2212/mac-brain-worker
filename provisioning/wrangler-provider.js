@@ -242,10 +242,11 @@ export function createWranglerProvider({ runner = createProcessRunner(), profile
       return { kind: 'vectorize', name: actualName, providerId: actualName, dimensions: actualDimensions, metric: actualMetric };
     },
 
-    async applyMigrations({ databaseName, schemaPath, configPath } = {}) {
+    async applyMigrations({ databaseName, schemaPath, migrationsDir, configPath } = {}) {
+      if (typeof migrationsDir !== 'string' || migrationsDir.length === 0) throw new ProviderCommandError('migration directory descriptor', 0);
       await invoke('d1 schema apply', ['d1', 'execute', databaseName, '--remote', '--file', schemaPath], { configPath });
       await invoke('d1 migrations apply', ['d1', 'migrations', 'apply', databaseName, '--remote'], { configPath });
-      return { state: 'applied', applied: [schemaPath, 'migrations'] };
+      return { state: 'applied', applied: [schemaPath, migrationsDir] };
     },
 
     async uploadCandidate({ workerName, configPath, message, secretFilePath } = {}) {

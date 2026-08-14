@@ -12,7 +12,7 @@ The default CLI operation is read-only inspection. Provisioning and rollback req
 
 Use a named Wrangler OAuth profile bound to the Meridian project directory. Supply that bound directory explicitly with `--auth-directory`; the adapter verifies the profile/directory binding before identity. The profile and the explicit `account_id` in the generated candidate config are the account boundary. Do not place `CLOUDFLARE_API_TOKEN`, API keys, or Core bearer values in this repository, a manifest, a ledger, a command argument, or a support artifact.
 
-The repository pins Wrangler to `4.120.0`. Run commands through the project installation after `npm ci`; do not silently switch to a global or latest binary.
+The repository pins Wrangler to `4.120.0`. Run commands through the project installation after `npm ci`; do not silently switch to a global or latest binary. The current Cloudflare API documents a beta Create Worker endpoint, but the pinned Wrangler adapter does not expose it and this branch does not read raw OAuth/API tokens. Consequently, the CLI intentionally stops with `worker_reservation_unsupported` before D1/Vectorize mutation until an account-scoped provider implements the atomic reservation hook.
 
 ## Read-only inspection
 
@@ -92,7 +92,7 @@ The transaction order is:
 
 1. identify the account and write an ephemeral account-pinned bootstrap config;
 2. inspect product capabilities and snapshot current relevant resources through that config;
-3. atomically reserve the unique Worker name, or fail closed before any resource mutation;
+3. atomically reserve the unique Worker name through a provider hook, or fail closed before any resource mutation;
 4. create uniquely named D1 and Vectorize resources with durable create intents/results through that config;
 5. materialize, read back, and digest the Core-only resource-bound config with the exact provider IDs;
 6. deliver the generated Core bearer once to the private ephemeral secrets-file sink;
@@ -101,7 +101,7 @@ The transaction order is:
 9. inspect the deployed version and require the exact version ID plus Worker name, construct the final candidate bound to that deployment, then run an injected validation suite when supplied;
 10. persist only nonsecret candidate, deployment, validation, and ownership state; validation checks are limited to bounded name/status/code fields.
 
-The independent branch can reach `candidate_deployed`/`pending_acceptance` without a Core-specific validation runner. It must not call that state production-ready. Migration completion is accepted only for an explicit `applied` provider result whose applied descriptors exactly match the requested schema path and migrations directory. A failed pre-upload migration is retryable only when the injected provider explicitly exposes durable retry-safety evidence; an `in_progress` migration otherwise blocks automatic retry. An upload-started or uncertain secret state also blocks automatic retry. The integration/acceptance chain supplies auth-negative, synthetic ingest/search/delete, health, diagnostics, and semantic-query checks against the actual Phase-5A contract.
+The independent branch can reach `candidate_deployed`/`pending_acceptance` without a Core-specific validation runner. It must not call that state production-ready. Migration completion is accepted only for an explicit `applied` provider result whose applied descriptors exactly match the requested schema path and migrations directory. A validation runner can produce `validated` only with at least one persisted check and all checks passed; empty or failed checks remain `pending_acceptance`. A failed pre-upload migration is retryable only when the injected provider explicitly exposes durable retry-safety evidence; an `in_progress` migration otherwise blocks automatic retry. An upload-started or uncertain secret state also blocks automatic retry. The integration/acceptance chain supplies auth-negative, synthetic ingest/search/delete, health, diagnostics, and semantic-query checks against the actual Phase-5A contract.
 
 ## Rollback
 
@@ -129,4 +129,4 @@ npm run provision -- --artifact-digest --source-root /path/to/core-artifact
 npm run dry-run
 ```
 
-The candidate-config dry run should also be run against the ephemeral generated config and a synthetic secrets file before any live mutation. `npm run dry-run` validates the current checked-in Worker configuration only. The artifact digest command is locale-independent and rejects forbidden Telegram/Workflow markers; compute it from the minimized Core-only artifact root, not this historical repository root. Neither dry run is live deployment, migration, semantic search, auth-negative, or account-quota evidence.
+The candidate-config dry run should also be run against the ephemeral generated config and a synthetic secrets file before any live mutation. `npm run dry-run` validates the current checked-in Worker configuration only. The artifact digest command is locale-independent and rejects forbidden Telegram/Workflow markers, Windows separators, traversal segments, and paths outside the selected artifact root; compute it from the minimized Core-only artifact root, not this historical repository root. Neither dry run is live deployment, migration, semantic search, auth-negative, or account-quota evidence.

@@ -6,18 +6,42 @@ export const LEDGER_VERSION = 1;
 
 const FORBIDDEN_KEYS = new Set([
   'secretvalue',
+  'secretfile',
   'token',
+  'credential',
+  'bearer',
   'password',
   'authorization',
+  'body',
+  'content',
+  'details',
+  'error',
+  'raw',
+  'response',
+  'headers',
+  'value',
+  'values',
   'rawbody',
   'stdout',
   'stderr',
   'privatekey',
   'apikey',
 ]);
+const LEDGER_KEYS = new Set(['ledgerVersion', 'transactionId', 'startedAt', 'updatedAt', 'state', 'account', 'manifest', 'preExisting', 'created', 'mutations', 'candidate', 'deployment', 'migrations', 'validation', 'secret', 'failure', 'rollback', 'config', 'integrityDigest']);
+const RESOURCE_KEYS = new Set(['kind', 'name', 'providerId', 'createdByTransaction', 'dimensions', 'metric', 'workerName', 'versionId', 'databaseName', 'reason']);
+const MUTATION_KEYS = new Set(['operation', 'status', 'resource', 'reason', 'recordedAt']);
+const ROLLBACK_ACTION_KEYS = new Set(['resource', 'name', 'providerId', 'state', 'reason']);
+const LEDGER_STATES = new Set(['planned', 'provisioning', 'failed', 'validated', 'candidate_deployed', 'rolled_back']);
+const MUTATION_STATES = new Set(['started', 'succeeded', 'failed', 'blocked']);
+const DEPLOYMENT_STATES = new Set(['uploaded', 'deployed']);
+const MIGRATION_STATES = new Set(['not_started', 'in_progress', 'applied']);
+const SECRET_STATES = new Set(['not_started', 'transferring', 'staged', 'stored']);
+const ROLLBACK_STATES = new Set(['not_started', 'running', 'blocked', 'failed', 'rolled_back']);
 const VALIDATION_STATES = new Set(['not_started', 'running', 'passed', 'pending_acceptance']);
 const VALIDATION_CHECK_STATUSES = new Set(['passed', 'failed', 'pending', 'skipped', 'blocked']);
 const VALIDATION_CHECK_NAME_PATTERN = /^[a-z][a-z0-9_.:-]{0,95}$/i;
+const SAFE_TEXT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._:#%+@-]{0,191}$/;
+const SAFE_RELATIVE_PATH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,191}$/;
 
 function clone(value) {
   return structuredClone(value);
@@ -49,6 +73,42 @@ function nowIso(value = new Date()) {
   return value instanceof Date ? value.toISOString() : String(value);
 }
 
+function assertOnlyKeys(value, allowed, field) {
+  const unknown = Object.keys(value || {}).filter((key) => !allowed.has(key));
+  if (unknown.length > 0) throw new Error(`${field}.${unknown[0]} is not allowed in nonsecret state`);
+}
+
+function assertSafeText(value, field) {
+  if (typeof value !== 'string' || !SAFE_TEXT_PATTERN.test(value)) throw new Error(`${field} is not bounded safe text`);
+}
+
+function assertSafeRelativePath(value, field) {
+  if (typeof value !== 'string' || !SAFE_RELATIVE_PATH_PATTERN.test(value) || value.startsWith('/') || value.split('/').includes('..')) {
+    throw new Error(`${field} is not a bounded relative path`);
+  }
+}
+
+function assertResourceShape(resource, field) {
+  if (resource === null || resource === undefined) return;
+  if (!resource || typeof resource !== 'object' || Array.isArray(resource)) throw new Error(`${field} must be an object`);
+  assertOnlyKeys(resource, RESOURCE_KEYS, field);
+  for (const key of ['kind', 'name', 'providerId', 'metric', 'workerName', 'versionId', 'databaseName', 'reason']) {
+    if (resource[key] !== undefined) assertSafeText(resource[key], `${field}.${key}`);
+  }
+  if (resource.createdByTransaction !== undefined && typeof resource.createdByTransaction !== 'boolean') throw new Error(`${field}.createdByTransaction is invalid`);
+  if (resource.dimensions !== undefined && (!Number.isInteger(resource.dimensions) || resource.dimensions < 1)) throw new Error(`${field}.dimensions is invalid`);
+}
+
+function assertMutationShape(mutation, field = 'mutation') {
+  if (!mutation || typeof mutation !== 'object' || Array.isArray(mutation)) throw new Error(`${field} must be an object`);
+  assertOnlyKeys(mutation, MUTATION_KEYS, field);
+  assertSafeText(mutation.operation, `${field}.operation`);
+  if (typeof mutation.status !== 'string' || !MUTATION_STATES.has(mutation.status)) throw new Error(`${field}.status is invalid`);
+  assertResourceShape(mutation.resource, `${field}.resource`);
+  if (mutation.reason !== undefined) assertSafeText(mutation.reason, `${field}.reason`);
+  if (mutation.recordedAt !== undefined) assertSafeText(mutation.recordedAt, `${field}.recordedAt`);
+}
+
 export function normalizeValidationChecks(checks) {
   if (!Array.isArray(checks)) throw new Error('validation checks must be an array');
   return checks.map((check, index) => {
@@ -71,6 +131,62 @@ function assertValidationShape(ledger) {
   if (!validation || typeof validation !== 'object' || Array.isArray(validation)) throw new Error('ledger.validation must be an object');
   if (typeof validation.state !== 'string' || !VALIDATION_STATES.has(validation.state)) throw new Error('ledger.validation.state is invalid');
   normalizeValidationChecks(validation.checks);
+}
+
+function assertLedgerShape(ledger) {
+  if (!ledger || typeof ledger !== 'object' || Array.isArray(ledger)) throw new Error('ledger must be an object');
+  assertOnlyKeys(ledger, LEDGER_KEYS, 'ledger');
+  if (typeof ledger.ledgerVersion !== 'number' || ledger.ledgerVersion !== LEDGER_VERSION) throw new Error(`ledgerVersion must be ${LEDGER_VERSION}`);
+  if (typeof ledger.state !== 'string' || !LEDGER_STATES.has(ledger.state)) throw new Error('ledger.state is invalid');
+  for (const key of ['account', 'preExisting', 'created']) {
+    if (!ledger[key] || typeof ledger[key] !== 'object' || Array.isArray(ledger[key])) throw new Error(`ledger.${key} is invalid`);
+  }
+  assertOnlyKeys(ledger.account, new Set(['profile', 'accountId']), 'ledger.account');
+  assertOnlyKeys(ledger.preExisting, new Set(['worker', 'd1', 'vectorize']), 'ledger.preExisting');
+  assertOnlyKeys(ledger.created, new Set(['worker', 'd1', 'vectorize']), 'ledger.created');
+  assertResourceShape(ledger.preExisting.worker, 'ledger.preExisting.worker');
+  assertResourceShape(ledger.created.worker, 'ledger.created.worker');
+  for (const kind of ['d1', 'vectorize']) {
+    if (!Array.isArray(ledger.preExisting[kind])) throw new Error(`ledger.preExisting.${kind} must be an array`);
+    ledger.preExisting[kind].forEach((resource, index) => assertResourceShape(resource, `ledger.preExisting.${kind}[${index}]`));
+    assertResourceShape(ledger.created[kind], `ledger.created.${kind}`);
+  }
+  if (!Array.isArray(ledger.mutations)) throw new Error('ledger.mutations must be an array');
+  ledger.mutations.forEach((mutation, index) => assertMutationShape(mutation, `ledger.mutations[${index}]`));
+  if (ledger.deployment !== null) {
+    assertOnlyKeys(ledger.deployment, new Set(['workerName', 'versionId', 'state']), 'ledger.deployment');
+    assertSafeText(ledger.deployment.workerName, 'ledger.deployment.workerName');
+    assertSafeText(ledger.deployment.versionId, 'ledger.deployment.versionId');
+    if (!DEPLOYMENT_STATES.has(ledger.deployment.state)) throw new Error('ledger.deployment.state is invalid');
+  }
+  assertOnlyKeys(ledger.migrations, new Set(['requested', 'applied', 'state']), 'ledger.migrations');
+  if (!Array.isArray(ledger.migrations.requested) || !Array.isArray(ledger.migrations.applied) || !MIGRATION_STATES.has(ledger.migrations.state)) throw new Error('ledger.migrations is invalid');
+  [...ledger.migrations.requested, ...ledger.migrations.applied].forEach((value) => assertSafeRelativePath(value, 'ledger.migrations.path'));
+  assertValidationShape(ledger);
+  assertOnlyKeys(ledger.secret, new Set(['name', 'state']), 'ledger.secret');
+  assertSafeText(ledger.secret.name, 'ledger.secret.name');
+  if (!SECRET_STATES.has(ledger.secret.state)) throw new Error('ledger.secret.state is invalid');
+  if (ledger.failure !== null) {
+    assertOnlyKeys(ledger.failure, new Set(['operation', 'code', 'message']), 'ledger.failure');
+    assertSafeText(ledger.failure.operation, 'ledger.failure.operation');
+    assertSafeText(ledger.failure.code, 'ledger.failure.code');
+    assertSafeText(ledger.failure.message, 'ledger.failure.message');
+  }
+  assertOnlyKeys(ledger.rollback, new Set(['state', 'actions']), 'ledger.rollback');
+  if (!ROLLBACK_STATES.has(ledger.rollback.state) || !Array.isArray(ledger.rollback.actions)) throw new Error('ledger.rollback is invalid');
+  ledger.rollback.actions.forEach((action, index) => {
+    assertOnlyKeys(action, ROLLBACK_ACTION_KEYS, `ledger.rollback.actions[${index}]`);
+    assertSafeText(action.resource, `ledger.rollback.actions[${index}].resource`);
+    if (action.name !== undefined) assertSafeText(action.name, `ledger.rollback.actions[${index}].name`);
+    if (action.providerId !== undefined) assertSafeText(action.providerId, `ledger.rollback.actions[${index}].providerId`);
+    assertSafeText(action.state, `ledger.rollback.actions[${index}].state`);
+    if (action.reason !== undefined) assertSafeText(action.reason, `ledger.rollback.actions[${index}].reason`);
+  });
+  if (ledger.config !== undefined) {
+    assertOnlyKeys(ledger.config, new Set(['digest']), 'ledger.config');
+    assertSafeText(ledger.config.digest, 'ledger.config.digest');
+  }
+  if (typeof ledger.integrityDigest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(ledger.integrityDigest)) throw new Error('ledger.integrityDigest is invalid');
 }
 
 function assertNonsecret(value, sensitiveValues = [], field = 'ledger') {
@@ -124,20 +240,20 @@ export function createLedger({ transactionId, manifest, account, inventory, now 
     failure: null,
     rollback: { state: 'not_started', actions: [] },
   });
-  assertValidationShape(ledger);
+  assertLedgerShape(ledger);
   assertNonsecret(ledger);
   return ledger;
 }
 
 export function recordMutation(ledger, mutation, now = new Date()) {
-  if (!mutation || typeof mutation !== 'object' || Array.isArray(mutation)) throw new Error('mutation must be an object');
+  assertMutationShape(mutation);
   assertIntegrity(ledger);
   assertNonsecret(mutation);
   const next = clone(ledger);
   next.mutations.push({ ...clone(mutation), recordedAt: nowIso(now) });
   next.updatedAt = nowIso(now);
   const signed = withIntegrity(next);
-  assertValidationShape(signed);
+  assertLedgerShape(signed);
   assertNonsecret(signed);
   return signed;
 }
@@ -147,7 +263,7 @@ export function updateLedger(ledger, patch, now = new Date()) {
   assertIntegrity(ledger);
   const next = { ...clone(ledger), ...clone(patch), updatedAt: nowIso(now) };
   const signed = withIntegrity(next);
-  assertValidationShape(signed);
+  assertLedgerShape(signed);
   assertNonsecret(signed);
   return signed;
 }
@@ -177,7 +293,7 @@ export async function loadLedger(path) {
 }
 
 export function verifyLedgerIntegrity(ledger, sensitiveValues = []) {
-  assertValidationShape(ledger);
+  assertLedgerShape(ledger);
   assertNonsecret(ledger, sensitiveValues);
   assertIntegrity(ledger);
   return true;

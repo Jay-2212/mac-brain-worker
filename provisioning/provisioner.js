@@ -396,7 +396,7 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
   } catch (error) {
     throw operationError(error, 'inspect-candidate');
   }
-  if (observed?.versionId !== ledger.deployment.versionId) throw new ProvisioningError('candidate_identity_mismatch', 'inspect-candidate');
+  if (observed?.versionId !== ledger.deployment.versionId || observed?.workerName !== plan.worker.name) throw new ProvisioningError('candidate_identity_mismatch', 'inspect-candidate');
   const deployment = { workerName: plan.worker.name, versionId: ledger.deployment.versionId };
   const candidate = existingCandidate || createCandidate({
     manifest: normalizedManifest,
@@ -426,7 +426,8 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
     } catch {
       throw new ProvisioningError('validation_result_invalid', 'validation');
     }
-    const validationState = validation?.complete === true ? 'passed' : 'pending_acceptance';
+    const validationComplete = validation?.complete === true && checks.length > 0 && checks.every(({ status }) => status === 'passed');
+    const validationState = validationComplete ? 'passed' : 'pending_acceptance';
     ledger = updateLedger(ledger, { validation: { state: validationState, checks } }, now(clock));
     ledger = updateLedger(ledger, { state: validationState === 'passed' ? 'validated' : 'candidate_deployed' }, now(clock));
     await save(ledgerStore, ledger);

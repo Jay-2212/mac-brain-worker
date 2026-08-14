@@ -66,7 +66,7 @@ function assertRelativePath(value, field) {
     value.startsWith('~') ||
     /^[A-Za-z]:[\\/]/.test(value) ||
     value.startsWith('\\\\') ||
-    value.split('/').includes('..')
+    value.includes('\\') || value.split('/').includes('..')
   ) {
     throw new ContractError(`${field} must be a relative path`);
   }
