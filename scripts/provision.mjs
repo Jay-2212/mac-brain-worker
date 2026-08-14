@@ -3,7 +3,7 @@
 import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createWranglerProvider, createProcessRunner } from '../provisioning/wrangler-provider.js';
 import { computeArtifactDigest } from '../provisioning/artifact.js';
 import { writeCandidateConfig } from '../provisioning/config.js';
@@ -80,14 +80,14 @@ async function readManifest(path) {
   return JSON.parse(await readFile(path, 'utf8'));
 }
 
-function makeProvider(profile, authDirectory) {
+function makeProvider(profile, authDirectory, commandDirectory = process.cwd()) {
   if (!authDirectory) throw new Error('--auth-directory is required so the selected OAuth profile is account-scoped');
   const localBinary = join(process.cwd(), 'node_modules', '.bin', 'wrangler');
   if (!existsSync(localBinary)) throw new Error('repository-pinned Wrangler is missing; run npm ci before provisioning');
   return createWranglerProvider({
     profile,
     authDirectory,
-    runner: createProcessRunner({ binary: localBinary, cwd: process.cwd() }),
+    runner: createProcessRunner({ binary: localBinary, cwd: commandDirectory }),
   });
 }
 
@@ -131,13 +131,14 @@ async function main(argv) {
     throw new Error('--allow-live-mutation is required for provisioning and rollback');
   }
 
+  const sourceRoot = options.sourceRoot ? resolve(options.sourceRoot) : undefined;
   if (options.mode === 'artifact-digest') {
-    if (!options.sourceRoot) throw new Error('--source-root is required for artifact digesting');
-    process.stdout.write(`${await computeArtifactDigest(options.sourceRoot)}\n`);
+    if (!sourceRoot) throw new Error('--source-root is required for artifact digesting');
+    process.stdout.write(`${await computeArtifactDigest(sourceRoot)}\n`);
     return;
   }
 
-  const provider = makeProvider(options.profile, options.authDirectory);
+  const provider = makeProvider(options.profile, options.authDirectory, sourceRoot || process.cwd());
   if (options.mode === 'inspect') {
     const manifest = options.manifestPath ? await readManifest(options.manifestPath) : null;
     const capabilities = await provider.inspectCapabilities({ model: manifest?.workersAI?.model });
@@ -157,19 +158,19 @@ async function main(argv) {
 
   const manifest = await readManifest(options.manifestPath);
   if (!options.transactionId) throw new Error('--transaction is required for provisioning so retries reuse the same ownership ledger');
-  if (!options.sourceRoot) throw new Error('--source-root is required so the manifest digest is bound to the uploaded artifact');
+  if (!sourceRoot) throw new Error('--source-root is required so the manifest digest is bound to the uploaded artifact');
   const statePath = options.statePath || defaultStatePath(options.transactionId);
   const store = makeStore(statePath);
   let configArtifact;
   try {
     const result = await provision({
       manifest,
-      sourceRoot: options.sourceRoot,
+      sourceRoot,
       transactionId: options.transactionId,
       provider,
       ledgerStore: store,
       configPath: async ({ text }) => {
-        configArtifact = await writeCandidateConfig({ text, directory: options.sourceRoot });
+        configArtifact = await writeCandidateConfig({ text, directory: sourceRoot });
         return configArtifact.path;
       },
       secretSink: ({ name, value }) => writeEphemeralSecretsFile({ name, value }),
