@@ -6,6 +6,7 @@ import { computeArtifactDigest } from '../provisioning/artifact.js';
 import { materializeResourceNames } from '../provisioning/config.js';
 import { createLedger, recordMutation, updateLedger } from '../provisioning/ledger.js';
 import { provision, rollback } from '../provisioning/provisioner.js';
+import { TEST_VERSION_ID } from './worker-version-ids.js';
 
 const MANIFEST = {
   kind: 'meridian-release-manifest',
@@ -147,7 +148,7 @@ class FakeProvider {
     this.configPaths.push({ operation: 'upload', configPath });
     this.maybeFail('upload');
     this.resources.worker = { kind: 'worker', name: workerName, providerId: workerName };
-    return { workerName, versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee' };
+    return { workerName, versionId: TEST_VERSION_ID };
   }
 
   async deployCandidate({ versionId, configPath }) {
@@ -226,7 +227,7 @@ describe('transactional provisioning', () => {
     expect(result.ledger.state).toBe('validated');
     expect(result.candidate.deployment).toEqual({
       workerName: result.ledger.created.worker.name,
-      versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee',
+      versionId: TEST_VERSION_ID,
     });
     expect(result.ledger.candidate).toEqual(result.candidate);
     expect(result.ledger.created.d1.createdByTransaction).toBe(true);

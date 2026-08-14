@@ -6,6 +6,7 @@ import {
   validateReleaseManifest,
   verifyCandidate,
 } from '../provisioning/contract.js';
+import { OTHER_TEST_VERSION_ID, TEST_VERSION_ID } from './worker-version-ids.js';
 
 const DIGEST = `sha256:${'a'.repeat(64)}`;
 const ACCOUNT_ID = 'a'.repeat(32);
@@ -145,7 +146,7 @@ describe('Phase 5B release contract', () => {
       configDigest: `sha256:${'b'.repeat(64)}`,
       deployment: {
         workerName: 'meridian-core-tx-contract-001',
-        versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee',
+        versionId: TEST_VERSION_ID,
       },
     });
 
@@ -160,12 +161,12 @@ describe('Phase 5B release contract', () => {
 
     expect(candidate.deployment).toEqual({
       workerName: 'meridian-core-tx-contract-001',
-      versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee',
+      versionId: TEST_VERSION_ID,
     });
 
     expect(() => verifyCandidate(candidate, { transactionId: 'tx-other-001' })).toThrow(/transaction/i);
     expect(() => verifyCandidate(candidate, {
-      deployment: { workerName: candidate.deployment.workerName, versionId: 'eeeeeeee-1234-5678-9abc-dddddddddddd' },
+      deployment: { workerName: candidate.deployment.workerName, versionId: OTHER_TEST_VERSION_ID },
     })).toThrow(/deployment|version/i);
 
     const changedResources = structuredClone(candidate.resources);

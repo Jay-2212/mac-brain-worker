@@ -13,6 +13,7 @@ import {
   parseD1List,
   parseVectorizeList,
 } from '../provisioning/wrangler-provider.js';
+import { TEST_VERSION_ID } from './worker-version-ids.js';
 
 const MANIFEST = {
   kind: 'meridian-release-manifest',
@@ -223,7 +224,7 @@ describe('Wrangler provider adapter', () => {
   it('pins the candidate config on version inspection', async () => {
     const { calls, runner } = makeRunner();
     const provider = createWranglerProvider({ runner, profile: 'meridian' });
-    await provider.inspectCandidate({ workerName: 'meridian-core-tx-001', versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee', configPath: 'candidate.jsonc' });
+    await provider.inspectCandidate({ workerName: 'meridian-core-tx-001', versionId: TEST_VERSION_ID, configPath: 'candidate.jsonc' });
 
     const view = calls.find(({ args }) => args[0] === 'versions' && args[1] === 'view');
     expect(view.args).toEqual(expect.arrayContaining(['--config', 'candidate.jsonc', '--profile', 'meridian']));
@@ -268,7 +269,7 @@ describe('Wrangler provider adapter', () => {
       : { code: 0, stdout: 'ok' };
     const provider = createWranglerProvider({ runner, profile: 'meridian' });
 
-    await expect(provider.inspectCandidate({ workerName: 'meridian-core-tx-001', versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee' })).rejects.toMatchObject({ name: 'ProviderCommandError' });
+    await expect(provider.inspectCandidate({ workerName: 'meridian-core-tx-001', versionId: TEST_VERSION_ID })).rejects.toMatchObject({ name: 'ProviderCommandError' });
   });
 
   it('rejects malformed Worker version identifiers before deployment', async () => {
