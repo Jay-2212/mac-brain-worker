@@ -12,6 +12,7 @@ import {
 const VECTOR_STATES = new Set(['pending', 'ready', 'failed']);
 const VECTOR_ERROR_CODES = new Set(['PROVIDER_ERROR', 'VECTORIZE_ERROR', 'TIMEOUT', 'UNKNOWN_ERROR']);
 const MAX_METADATA_LENGTH = 256;
+const SAFE_METADATA_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 
 function invalid(message, code = 'VALIDATION_ERROR', status = 400) {
   throw new CoreError(code, message, status);
@@ -48,9 +49,7 @@ function validatePathFreeMetadata(value, label) {
     || value.length === 0
     || value.length > MAX_METADATA_LENGTH
     || value !== value.trim()
-    || /[\u0000-\u001F\u007F]/.test(value)
-    || value.includes('/')
-    || value.includes('\\')
+    || !SAFE_METADATA_TOKEN.test(value)
     || /^[A-Za-z]:/.test(value)
     || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(value)
   ) {
