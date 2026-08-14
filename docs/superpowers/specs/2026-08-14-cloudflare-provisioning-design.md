@@ -10,7 +10,7 @@ Use the repository-pinned Wrangler helper (`wrangler@4.120.0`) as a subprocess t
 
 Wrangler is the smallest maintainable mechanism for this repository because it already owns the supported D1, Vectorize, Workers AI, secret, migration, and Workers version operations. The adapter is injected behind a narrow interface, so deterministic tests do not need Cloudflare access and a future provider implementation can be substituted without changing transaction semantics.
 
-The deployment path uses `wrangler versions upload` followed by `wrangler versions deploy <version>@100`, which keeps upload and promotion separate and records the exact immutable version identifier. The provisioner does not create a stable tag, stable release, or public production claim.
+The deployment path uses `wrangler versions upload --secrets-file <ephemeral-private-file>` followed by `wrangler versions deploy <version>@100`, which keeps secret attachment, upload, and promotion tied to the exact immutable version identifier. Current Wrangler documents `secret put` as an immediate version creation and deployment, so Phase 5B does not use it. The provisioner does not create a stable tag, stable release, or public production claim.
 
 Official references checked on 2026-08-14:
 
@@ -20,10 +20,11 @@ Official references checked on 2026-08-14:
 - [Vectorize limits](https://developers.cloudflare.com/vectorize/platform/limits/)
 - [Workers AI pricing and free allocation](https://developers.cloudflare.com/workers-ai/platform/pricing/)
 - [Workers version/deployment separation](https://developers.cloudflare.com/workers/versions-and-deployments/deployment-management/)
+- [Workers secrets and upload-secrets-file](https://developers.cloudflare.com/workers/configuration/secrets/)
 
 ### Current read-only evidence
 
-The authenticated Meridian context is a named OAuth profile bound only to the Meridian directory. Read-only Wrangler checks succeeded for account identity, Workers permissions, D1 inventory, Vectorize inventory, Worker versions/deployments, secret-name inventory, and the Workers AI catalog. The account contains pre-existing historical resources named `mac-brain-db`, `mac-brain-index`, and the historical Worker secret names; those resources are never used as Phase-5 staging resources and are never deleted by this branch.
+The authenticated Meridian context is a named OAuth profile bound only to the Meridian directory. The adapter verifies that the requested profile is bound to the supplied auth directory before reading identity, and later mutations retain the profile plus candidate config/account boundary. Read-only Wrangler checks succeeded for account identity, Workers permissions, D1 inventory, Vectorize inventory, Worker versions/deployments, secret-name inventory, and the Workers AI catalog. The account contains pre-existing historical resources named `mac-brain-db`, `mac-brain-index`, and the historical Worker secret names; those resources are never used as Phase-5 staging resources and are never deleted by this branch.
 
 Workers AI catalog access confirmed the existing 768-dimensional BGE base model and the existing GLM model. The docs state that Workers AI is available on Free and Paid plans with a daily free allocation, while some models require a paid plan; the provisioner records capability evidence and does not guess account-specific quota or billing state. Vectorize creation remains account/plan constrained and is validated by the read-only inventory/operation result rather than by a hard-coded plan claim.
 
@@ -44,7 +45,7 @@ The provisioner consumes a `meridian-release-manifest` and does not inspect Core
 
 The manifest rejects Telegram and Workflow modules/bindings. It does not name or require a Telegram bot, webhook, authorized user, Workflow class, or Workflow binding. Phase 5A/integration may provide a different secret name, entrypoint, schema, and compatibility values without changing the transaction or provider APIs.
 
-The materialized candidate adds transaction-specific resource names, exact provider IDs, the generated Wrangler config digest, the deployed Worker version ID, and a candidate digest. The candidate is verified from a canonical JSON representation before and after deployment. Local absolute paths are used only transiently by the subprocess adapter; they are not written to the candidate, ledger, or provider-facing release metadata.
+The materialized candidate adds transaction-specific resource names, exact provider IDs, the generated Wrangler config digest, the deployed Worker version ID, and a candidate digest. The candidate is verified from a canonical JSON representation before and after deployment. The CLI requires an explicit source/artifact root and recomputes the deterministic `meridian-artifact-v1` tree digest before any mutation; generated directories and dotenv/private-key files are excluded. Local absolute paths are used only transiently by the subprocess adapter; they are not written to the candidate, ledger, or provider-facing release metadata.
 
 ## Transaction and ownership model
 
@@ -62,15 +63,16 @@ requested/applied migrations
 validation results
 failure and rollback state
 secret metadata only (name and lifecycle status, never a value)
+tamper-evident integrity digest over all ledger fields except that digest
 ```
 
 Resource creation is a two-phase ledger operation: persist a create intent before the provider call, then persist the returned provider ID and exact attributes before proceeding. If a process is interrupted after the provider call but before the result is recorded, retry fails closed when it sees an unproven exact-name resource; it does not claim ownership or delete it. A retry is allowed to resume resources whose provider IDs were durably recorded.
 
-Rollback re-inventories every resource and requires the exact recorded provider ID plus the recorded immutable attributes. It will only delete a resource whose ledger record says `createdByTransaction: true`. Pre-existing resources, same-name collisions, uncertain interrupted creates, and similar-name resources are preserved. Repeated rollback is a no-op for already absent owned resources and records the result. Worker cleanup is opt-in because uploaded Worker versions are immutable and deleting a Worker is a separate destructive action; the default rollback removes only transaction-owned D1 and Vectorize resources.
+Rollback verifies the ledger integrity digest, re-checks account context, re-inventories every resource, requires a matching succeeded create mutation, and requires the exact recorded provider ID plus immutable attributes. It also blocks any resource name present in the original pre-existing snapshot. Wrangler's current delete commands accept names rather than IDs, so the adapter performs one final exact-ID/attribute inventory immediately before the name-based delete and fails closed on mismatch. It will only delete a resource whose ledger record says `createdByTransaction: true`. Pre-existing resources, same-name collisions, uncertain interrupted creates, and similar-name resources are preserved. Repeated rollback is a no-op for already absent owned resources and records the result. Worker cleanup is opt-in because uploaded Worker versions are immutable and deleting a Worker is a separate destructive action; the default rollback removes only transaction-owned D1 and Vectorize resources.
 
 ## Secret boundary
 
-The secret module generates 256 bits of randomness using Node's cryptographic random source, presents the resulting bearer value to exactly one injected trusted sink, and wipes the temporary byte buffer. The sink may use Wrangler's stdin-based `secret put` operation; the value is never a command argument, log message, ledger field, candidate field, snapshot, or error message. The provisioner result contains only secret name and lifecycle status. The eventual Mac app can replace the sink with a Keychain handoff without changing the provider or ledger model.
+The secret module generates 256 bits of randomness using Node's cryptographic random source, presents the resulting bearer value to exactly one injected trusted sink, and wipes the temporary byte buffer. The CLI sink writes a mode-0600 JSON secrets file in a private temporary directory; the provider passes that path only to `versions upload --secrets-file`, and the provisioner removes the directory in a `finally` boundary. The value is never a command argument, log message, ledger field, candidate field, snapshot, or error message. The provisioner records `staged` before migrations and `stored` only after the immutable version upload succeeds. The eventual Mac app can replace the sink with a Keychain/provider handoff without changing the candidate or ledger model.
 
 ## Flow
 
@@ -85,9 +87,9 @@ unique names -> D1 create intent/result -> Vectorize create intent/result
         |
 materialize bindings/config + candidate digest
         |
-one-shot Core secret sink -> ordered schema/migrations
+one-shot Core secret sink -> ephemeral secrets file -> ordered schema/migrations
         |
-upload immutable Worker version -> deploy exact version
+upload immutable Worker version with secret -> deploy exact version
         |
 diagnostics/version + auth-negative + injected safe validation
         |
@@ -98,5 +100,4 @@ Failures leave a resumable failed ledger. Explicit rollback is a separate operat
 
 ## Verification strategy
 
-The deterministic suite uses a fake provider with failure injection at every mutation boundary. It covers clean provisioning, unrelated resources, exact/similar collisions, D1/Vectorize/secret/migration/deployment failures, interrupted create intents, retry/resume, repeated rollback, ownership checks, candidate tampering, secret redaction, and forbidden Telegram/Workflow coupling. The real Wrangler adapter is checked for command shape, noninteractive flags, config rendering, redacted provider errors, and no secret argument/output. Existing Meridian tests, syntax checks, and the official Wrangler dry run remain required gates.
-
+The deterministic suite uses a fake provider with failure injection at every mutation boundary. It covers clean provisioning, unrelated resources, exact/similar collisions, D1/Vectorize/secret/migration/deployment failures, interrupted create intents, retry/resume, repeated rollback, ownership checks, ledger tamper detection, candidate tampering, source-digest binding, secret redaction, environment scrubbing, and forbidden Telegram/Workflow coupling. The real Wrangler adapter is checked for command shape, noninteractive flags, auth-profile binding, config rendering, redacted provider errors, exact pre-delete rechecks, and no secret argument/output. Existing Meridian tests, syntax checks, the candidate-config dry run, artifact digest command, and the official Wrangler dry run remain required gates.

@@ -5,22 +5,27 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createWranglerProvider, createProcessRunner } from '../provisioning/wrangler-provider.js';
+import { computeArtifactDigest } from '../provisioning/artifact.js';
 import { writeCandidateConfig } from '../provisioning/config.js';
 import { loadLedger, persistLedger } from '../provisioning/ledger.js';
 import { provision, rollback } from '../provisioning/provisioner.js';
+import { writeEphemeralSecretsFile } from '../provisioning/secrets.js';
 
 const HELP = `Meridian Phase 5B provisioning tool
 
 Usage:
-  node scripts/provision.mjs --inspect [--manifest <path>] [--profile <name>]
-  node scripts/provision.mjs --provision --manifest <path> --transaction <id> --allow-live-mutation
-  node scripts/provision.mjs --rollback <ledger-path> --allow-live-mutation [--profile <name>]
+  node scripts/provision.mjs --inspect [--manifest <path>] [--profile <name>] --auth-directory <path>
+  node scripts/provision.mjs --artifact-digest --source-root <path>
+  node scripts/provision.mjs --provision --manifest <path> --source-root <path> --transaction <id> --allow-live-mutation
+  node scripts/provision.mjs --rollback <ledger-path> --allow-live-mutation [--profile <name>] --auth-directory <path>
 
 Options:
   --inspect                 Read-only account, capability, and resource inspection
+  --artifact-digest         Print the deterministic digest for a source/artifact root
   --provision               Resume or run a transaction from a release manifest
   --rollback <path>         Roll back only resources recorded as transaction-owned
   --manifest <path>         Relative or absolute local release manifest JSON path
+  --source-root <path>      Exact source/artifact root whose digest must match the manifest
   --transaction <id>        Stable transaction ID used for unique resource names
   --state <path>            Nonsecret transaction ledger path
   --profile <name>          Wrangler OAuth profile (default: meridian)
@@ -39,13 +44,15 @@ function parseArgs(argv) {
     const argument = argv[index];
     if (argument === '--help' || argument === '-h') result.help = true;
     else if (argument === '--inspect') result.mode = 'inspect';
+    else if (argument === '--artifact-digest') result.mode = 'artifact-digest';
     else if (argument === '--provision') result.mode = 'provision';
     else if (argument === '--allow-live-mutation') result.allowLiveMutation = true;
-    else if (argument === '--manifest' || argument === '--transaction' || argument === '--state' || argument === '--profile' || argument === '--auth-directory') {
+    else if (argument === '--manifest' || argument === '--source-root' || argument === '--transaction' || argument === '--state' || argument === '--profile' || argument === '--auth-directory') {
       const value = argv[index + 1];
       if (!value || value.startsWith('--')) throw new Error(`${argument} requires a value`);
       index += 1;
       if (argument === '--manifest') result.manifestPath = value;
+      if (argument === '--source-root') result.sourceRoot = value;
       if (argument === '--transaction') result.transactionId = value;
       if (argument === '--state') result.statePath = value;
       if (argument === '--profile') result.profile = value;
@@ -74,12 +81,13 @@ async function readManifest(path) {
 }
 
 function makeProvider(profile, authDirectory) {
+  if (!authDirectory) throw new Error('--auth-directory is required so the selected OAuth profile is account-scoped');
   const localBinary = join(process.cwd(), 'node_modules', '.bin', 'wrangler');
-  const binary = existsSync(localBinary) ? localBinary : 'wrangler';
+  if (!existsSync(localBinary)) throw new Error('repository-pinned Wrangler is missing; run npm ci before provisioning');
   return createWranglerProvider({
     profile,
-    authDirectory: authDirectory || process.cwd(),
-    runner: createProcessRunner({ binary, cwd: process.cwd() }),
+    authDirectory,
+    runner: createProcessRunner({ binary: localBinary, cwd: process.cwd() }),
   });
 }
 
@@ -123,6 +131,12 @@ async function main(argv) {
     throw new Error('--allow-live-mutation is required for provisioning and rollback');
   }
 
+  if (options.mode === 'artifact-digest') {
+    if (!options.sourceRoot) throw new Error('--source-root is required for artifact digesting');
+    process.stdout.write(`${await computeArtifactDigest(options.sourceRoot)}\n`);
+    return;
+  }
+
   const provider = makeProvider(options.profile, options.authDirectory);
   if (options.mode === 'inspect') {
     const manifest = options.manifestPath ? await readManifest(options.manifestPath) : null;
@@ -143,20 +157,22 @@ async function main(argv) {
 
   const manifest = await readManifest(options.manifestPath);
   if (!options.transactionId) throw new Error('--transaction is required for provisioning so retries reuse the same ownership ledger');
+  if (!options.sourceRoot) throw new Error('--source-root is required so the manifest digest is bound to the uploaded artifact');
   const statePath = options.statePath || defaultStatePath(options.transactionId);
   const store = makeStore(statePath);
   let configArtifact;
   try {
     const result = await provision({
       manifest,
+      sourceRoot: options.sourceRoot,
       transactionId: options.transactionId,
       provider,
       ledgerStore: store,
       configPath: async ({ text }) => {
-        configArtifact = await writeCandidateConfig({ text, directory: process.cwd() });
+        configArtifact = await writeCandidateConfig({ text, directory: options.sourceRoot });
         return configArtifact.path;
       },
-      secretSink: ({ name, value, workerName, configPath }) => provider.putSecret({ name, value, workerName, configPath }),
+      secretSink: ({ name, value }) => writeEphemeralSecretsFile({ name, value }),
     });
     process.stdout.write(`${JSON.stringify(summary(result.ledger), null, 2)}\n`);
   } finally {

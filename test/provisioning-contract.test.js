@@ -88,6 +88,13 @@ describe('Phase 5B release contract', () => {
     }))).toThrow(/dimension/i);
   });
 
+  it('rejects unknown fields and non-identifier Core binding aliases', () => {
+    expect(() => validateReleaseManifest(validManifest({ unexpected: 'must-not-persist' }))).toThrow(/unknown|unexpected/i);
+    expect(() => validateReleaseManifest(validManifest({
+      worker: { ...validManifest().worker, bindings: { d1: 'document contents', vectorize: 'VECTOR_INDEX', ai: 'AI' } },
+    }))).toThrow(/binding/i);
+  });
+
   it('canonicalizes object key order and produces a SHA-256 digest', () => {
     expect(canonicalJson({ b: 2, a: { d: 4, c: 3 } })).toBe(canonicalJson({ a: { c: 3, d: 4 }, b: 2 }));
     expect(sha256Text('meridian')).toMatch(/^sha256:[0-9a-f]{64}$/);
@@ -121,4 +128,3 @@ describe('Phase 5B release contract', () => {
     })).toThrow(/digest|provider/i);
   });
 });
-

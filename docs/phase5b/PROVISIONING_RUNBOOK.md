@@ -10,7 +10,7 @@ The default CLI operation is read-only inspection. Provisioning and rollback req
 
 ## Authentication
 
-Use a named Wrangler OAuth profile bound to the Meridian project directory. The profile and the explicit `account_id` in the generated candidate config are the account boundary. Do not place `CLOUDFLARE_API_TOKEN`, API keys, or Core bearer values in this repository, a manifest, a ledger, a command argument, or a support artifact.
+Use a named Wrangler OAuth profile bound to the Meridian project directory. Supply that bound directory explicitly with `--auth-directory`; the adapter verifies the profile/directory binding before identity. The profile and the explicit `account_id` in the generated candidate config are the account boundary. Do not place `CLOUDFLARE_API_TOKEN`, API keys, or Core bearer values in this repository, a manifest, a ledger, a command argument, or a support artifact.
 
 The repository pins Wrangler to `4.120.0`. Run commands through the project installation after `npm ci`; do not silently switch to a global or latest binary.
 
@@ -20,12 +20,20 @@ From the Meridian checkout:
 
 ```sh
 npm ci
-npm run provision -- --inspect --profile meridian
+npm run provision -- --inspect --profile meridian --auth-directory /Users/jay/Documents/meridian
 ```
 
 Inspection checks the authenticated account context, Workers permission evidence, D1 and Vectorize list access, and the Workers AI model catalog. It inventories names and nonsecret provider identifiers. Account-specific quota and billing state remain explicit provider evidence; the tool does not infer them from a successful dry run.
 
 The existing historical resources `mac-brain-db` and `mac-brain-index` are pre-existing resources. They are not Phase-5 transaction resources and must never be selected for rollback.
+
+Before provisioning, compute the digest from the exact source/artifact root that the manifest describes:
+
+```sh
+npm run provision -- --artifact-digest --source-root /path/to/core-artifact
+```
+
+The returned digest must be the manifest's `artifact.sourceDigest`. The digest excludes generated dependency/config directories and dotenv/private-key files so credentials cannot enter the release identity.
 
 ## Manifest contract
 
@@ -70,12 +78,14 @@ Provisioning requires a stable transaction ID. Reuse the same ID to resume a rec
 npm run provision -- \
   --provision \
   --manifest path/to/core-release-manifest.json \
+  --source-root path/to/core-artifact \
   --transaction tx-2026-08-14-candidate-001 \
   --profile meridian \
+  --auth-directory /Users/jay/Documents/meridian \
   --allow-live-mutation
 ```
 
-The CLI creates an ephemeral private Wrangler config after the D1 and Vectorize provider IDs are known, then removes it in a `finally` block. The ledger is written outside the repository by default at `~/.config/meridian/provisioning/<transaction>.json`; use `--state` to choose another nonsecret path.
+The CLI creates an ephemeral private Wrangler config under the source root after the D1 and Vectorize provider IDs are known, then removes it in a `finally` block. Relative Worker and migration paths therefore resolve against the selected artifact. It also creates a private mode-0600 secrets file for the immutable upload and removes it after the transaction. The ledger is written outside the repository by default at `~/.config/meridian/provisioning/<transaction>.json`; use `--state` to choose another nonsecret path.
 
 The transaction order is:
 
@@ -83,9 +93,9 @@ The transaction order is:
 2. snapshot current relevant resources;
 3. create uniquely named D1 and Vectorize resources with durable create intents/results;
 4. materialize and digest the Core-only candidate config;
-5. deliver the generated Core bearer once to the Wrangler stdin secret sink;
+5. deliver the generated Core bearer once to the private ephemeral secrets-file sink;
 6. apply schema and ordered migrations;
-7. upload a Worker version, then deploy that exact version at 100%;
+7. upload a Worker version with `--secrets-file`, then deploy that exact version at 100%;
 8. inspect the deployed version and run an injected validation suite when supplied;
 9. persist only nonsecret candidate, deployment, validation, and ownership state.
 
@@ -97,10 +107,11 @@ The independent branch can reach `candidate_deployed`/`pending_acceptance` witho
 npm run provision -- \
   --rollback ~/.config/meridian/provisioning/tx-2026-08-14-candidate-001.json \
   --profile meridian \
+  --auth-directory /Users/jay/Documents/meridian \
   --allow-live-mutation
 ```
 
-Rollback re-inventories resources, compares exact recorded provider IDs and immutable attributes, and deletes only D1/Vectorize resources recorded as `createdByTransaction: true`. It preserves pre-existing and uncertain resources. Re-running rollback is idempotent. A Worker candidate is recorded as preserved because deleting a Worker/version is a separate destructive operator decision.
+Rollback verifies the tamper-evident ledger and account context, re-inventories resources, requires a matching succeeded create mutation, compares exact recorded provider IDs and immutable attributes immediately before deletion, and deletes only D1/Vectorize resources recorded as `createdByTransaction: true`. It preserves pre-existing and uncertain resources. Re-running rollback is idempotent. A Worker candidate is recorded as preserved because deleting a Worker/version is a separate destructive operator decision.
 
 If ownership verification fails, rollback records `blocked` and performs no deletion for that resource. Do not resolve an ownership mismatch by deleting by name.
 
@@ -111,8 +122,8 @@ npm test
 npm run typecheck
 node --check scripts/provision.mjs
 npm run provision -- --help
+npm run provision -- --artifact-digest --source-root .
 npm run dry-run
 ```
 
-`npm run dry-run` validates the current checked-in Worker configuration only. It is not live deployment, migration, semantic search, auth-negative, or account-quota evidence.
-
+The candidate-config dry run should also be run against the ephemeral generated config and a synthetic secrets file before any live mutation. `npm run dry-run` validates the current checked-in Worker configuration only. Neither dry run is live deployment, migration, semantic search, auth-negative, or account-quota evidence.

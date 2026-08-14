@@ -1,4 +1,7 @@
 import { randomBytes as nodeRandomBytes } from 'node:crypto';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const SECRET_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,127}$/;
 
@@ -34,3 +37,32 @@ export async function withGeneratedBearerSecret(consumer, {
   }
 }
 
+export async function writeEphemeralSecretsFile({ name, value, directory = tmpdir() } = {}) {
+  if (typeof name !== 'string' || !SECRET_NAME_PATTERN.test(name)) throw new Error('secret name is invalid');
+  if (typeof value !== 'string' || value.length === 0) throw new Error('secret value is required in memory');
+  if (typeof directory !== 'string' || directory.length === 0) throw new Error('secret directory is required');
+
+  const root = await mkdtemp(join(directory, 'meridian-phase5b-secret-'));
+  try {
+    await chmod(root, 0o700);
+    const secretFilePath = join(root, 'secrets.json');
+    await writeFile(secretFilePath, `${JSON.stringify({ [name]: value })}\n`, {
+      encoding: 'utf8',
+      flag: 'wx',
+      mode: 0o600,
+    });
+    await chmod(secretFilePath, 0o600);
+    let cleaned = false;
+    return {
+      secretFilePath,
+      async cleanup() {
+        if (cleaned) return;
+        cleaned = true;
+        await rm(root, { recursive: true, force: true });
+      },
+    };
+  } catch (error) {
+    await rm(root, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}

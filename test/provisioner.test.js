@@ -1,6 +1,10 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { computeArtifactDigest } from '../provisioning/artifact.js';
 import { materializeResourceNames } from '../provisioning/config.js';
-import { createLedger, recordMutation } from '../provisioning/ledger.js';
+import { createLedger, recordMutation, updateLedger } from '../provisioning/ledger.js';
 import { provision, rollback } from '../provisioning/provisioner.js';
 
 const MANIFEST = {
@@ -34,8 +38,9 @@ function clone(value) {
 }
 
 class FakeProvider {
-  constructor({ failAt = null, preExisting = {} } = {}) {
+  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false } = {}) {
     this.failAt = failAt;
+    this.vectorizeAttributesDrift = vectorizeAttributesDrift;
     this.calls = [];
     this.resources = {
       worker: preExisting.worker || null,
@@ -87,15 +92,15 @@ class FakeProvider {
   async createVectorize({ name, dimensions, metric }) {
     this.calls.push('create-vectorize');
     this.maybeFail('vectorize');
-    const resource = { kind: 'vectorize', name, providerId: name, dimensions, metric };
+    const resource = { kind: 'vectorize', name, providerId: name, dimensions: this.vectorizeAttributesDrift ? dimensions / 2 : dimensions, metric };
     this.resources.vectorize.push(resource);
     return resource;
   }
 
-  async putSecret({ name, value }) {
-    this.calls.push({ operation: 'put-secret', name, value });
+  async stageSecret({ name, value }) {
+    this.calls.push({ operation: 'stage-secret', name, valueLength: value.length });
     this.maybeFail('secret');
-    return { name, state: 'stored' };
+    return { secretFilePath: 'ephemeral-secret-file.json' };
   }
 
   async applyMigrations() {
@@ -104,8 +109,8 @@ class FakeProvider {
     return { state: 'applied', applied: ['schema.sql', '0001_add_indexes.sql'] };
   }
 
-  async uploadCandidate({ workerName }) {
-    this.calls.push('upload');
+  async uploadCandidate({ workerName, secretFilePath }) {
+    this.calls.push({ operation: 'upload', secretFilePath });
     this.maybeFail('upload');
     this.resources.worker = { kind: 'worker', name: workerName, providerId: workerName };
     return { workerName, versionId: 'version-001' };
@@ -151,7 +156,7 @@ function options(provider, store, transactionId = 'tx-provision-001', extra = {}
     provider,
     ledgerStore: store,
     configPath: 'candidate.jsonc',
-    secretSink: ({ name, value }) => provider.putSecret({ name, value }),
+    secretSink: ({ name, value }) => provider.stageSecret({ name, value }),
     validationRunner: async () => ({ complete: true, checks: [
       { name: 'auth-negative', status: 'passed' },
       { name: 'synthetic-ingest-search-delete', status: 'passed' },
@@ -173,8 +178,9 @@ describe('transactional provisioning', () => {
     expect(result.ledger.secret).toEqual({ name: 'MERIDIAN_CORE_TOKEN', state: 'stored' });
     expect(JSON.stringify(result)).not.toMatch(/secret-value|document contents/);
     expect(provider.calls.map((call) => typeof call === 'string' ? call : call.operation)).toEqual([
-      'identify', 'capabilities', 'inventory', 'create-d1', 'create-vectorize', 'put-secret', 'migrations', 'upload', 'deploy', 'inspect-candidate',
+      'identify', 'capabilities', 'inventory', 'create-d1', 'create-vectorize', 'stage-secret', 'migrations', 'upload', 'deploy', 'inspect-candidate',
     ]);
+    expect(provider.calls.find((call) => typeof call === 'object' && call.operation === 'upload').secretFilePath).toBe('ephemeral-secret-file.json');
   });
 
   it('preserves unrelated pre-existing resources while provisioning unique names', async () => {
@@ -203,7 +209,7 @@ describe('transactional provisioning', () => {
   it.each([
     ['d1', 'create-d1'],
     ['vectorize', 'create-vectorize'],
-    ['secret', 'put-secret'],
+    ['secret', 'stage-secret'],
     ['migration', 'migrations'],
     ['upload', 'upload'],
     ['deploy', 'deploy'],
@@ -241,6 +247,25 @@ describe('transactional provisioning', () => {
     await expect(provision(options(provider, store, transactionId))).rejects.toMatchObject({ code: 'uncertain_resource_ownership' });
     expect(provider.calls.some((call) => call === 'delete-d1')).toBe(false);
   });
+
+  it('fails closed when a provider returns mismatched Vectorize attributes', async () => {
+    const provider = new FakeProvider({ vectorizeAttributesDrift: true });
+    const store = memoryStore();
+
+    await expect(provision(options(provider, store, 'tx-vector-attributes-001'))).rejects.toMatchObject({ code: 'provider_identity_invalid' });
+    expect(store.get().state).toBe('failed');
+  });
+
+  it('rejects a manifest whose source digest does not match the selected artifact root', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-source-'));
+    await writeFile(join(root, 'index.js'), 'export default 1;\n');
+    const actualDigest = await computeArtifactDigest(root);
+    const manifest = { ...MANIFEST, artifact: { sourceDigest: `sha256:${'b'.repeat(64)}` } };
+
+    await expect(provision({ ...options(new FakeProvider(), memoryStore(), 'tx-source-digest-001'), manifest, sourceRoot: root })).rejects.toMatchObject({ code: 'source_digest_mismatch' });
+    expect(actualDigest).not.toBe(manifest.artifact.sourceDigest);
+    await rm(root, { recursive: true, force: true });
+  });
 });
 
 describe('ownership-safe rollback', () => {
@@ -263,12 +288,44 @@ describe('ownership-safe rollback', () => {
     const names = materializeResourceNames(MANIFEST, transactionId);
     const provider = new FakeProvider({ preExisting: { d1: [{ kind: 'd1', name: names.d1.name, providerId: 'different-id' }] } });
     const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
-    ledger.created.d1 = { kind: 'd1', name: names.d1.name, providerId: 'owned-id', createdByTransaction: true };
+    const ownedLedger = updateLedger(ledger, { created: { ...ledger.created, d1: { kind: 'd1', name: names.d1.name, providerId: 'owned-id', createdByTransaction: true } } }, '2026-08-14T12:00:01.000Z');
+    const recordedLedger = recordMutation(ownedLedger, { operation: 'create-d1', status: 'succeeded', resource: { kind: 'd1', name: names.d1.name, providerId: 'owned-id' } }, '2026-08-14T12:00:02.000Z');
     const store = memoryStore();
 
-    const result = await rollback({ ledger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+    const result = await rollback({ ledger: recordedLedger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
     expect(result.rollback.state).toBe('blocked');
     expect(result.rollback.actions).toEqual([expect.objectContaining({ resource: 'd1', state: 'ownership_mismatch' })]);
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'delete-d1')).toBe(false);
+  });
+
+  it('blocks rollback when a ledger claims ownership of a pre-existing resource', async () => {
+    const transactionId = 'tx-rollback-003';
+    const names = materializeResourceNames(MANIFEST, transactionId);
+    const preExisting = { kind: 'd1', name: names.d1.name, providerId: 'pre-existing-id' };
+    const provider = new FakeProvider({ preExisting: { d1: [preExisting] } });
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [preExisting], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+    const ownedLedger = updateLedger(ledger, { created: { ...ledger.created, d1: { ...preExisting, createdByTransaction: true } } }, '2026-08-14T12:00:01.000Z');
+    const store = memoryStore();
+
+    const result = await rollback({ ledger: ownedLedger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+    expect(result.rollback.state).toBe('blocked');
+    expect(result.rollback.actions).toEqual([expect.objectContaining({ resource: 'd1', state: 'pre_existing_resource' })]);
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'delete-d1')).toBe(false);
+  });
+
+  it('blocks rollback when a created marker has no matching succeeded creation mutation', async () => {
+    const transactionId = 'tx-rollback-004';
+    const names = materializeResourceNames(MANIFEST, transactionId);
+    const provider = new FakeProvider();
+    const owned = { kind: 'd1', name: names.d1.name, providerId: 'owned-id' };
+    provider.resources.d1.push(owned);
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+    const ownedLedger = updateLedger(ledger, { created: { ...ledger.created, d1: { ...owned, createdByTransaction: true } } }, '2026-08-14T12:00:01.000Z');
+    const store = memoryStore();
+
+    const result = await rollback({ ledger: ownedLedger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+    expect(result.rollback.state).toBe('blocked');
+    expect(result.rollback.actions).toEqual([expect.objectContaining({ resource: 'd1', state: 'ownership_unproven' })]);
     expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'delete-d1')).toBe(false);
   });
 });

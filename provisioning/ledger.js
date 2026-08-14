@@ -1,6 +1,6 @@
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { validateReleaseManifest } from './contract.js';
+import { canonicalJson, sha256Text, validateReleaseManifest } from './contract.js';
 
 export const LEDGER_VERSION = 1;
 
@@ -18,6 +18,28 @@ const FORBIDDEN_KEYS = new Set([
 
 function clone(value) {
   return structuredClone(value);
+}
+
+function integrityPayload(ledger) {
+  const payload = clone(ledger);
+  delete payload.integrityDigest;
+  return payload;
+}
+
+function computeIntegrityDigest(ledger) {
+  return sha256Text(canonicalJson(integrityPayload(ledger)));
+}
+
+function withIntegrity(ledger) {
+  const next = clone(ledger);
+  next.integrityDigest = computeIntegrityDigest(next);
+  return next;
+}
+
+function assertIntegrity(ledger) {
+  if (typeof ledger?.integrityDigest !== 'string' || computeIntegrityDigest(ledger) !== ledger.integrityDigest) {
+    throw new Error('ledger integrity verification failed');
+  }
 }
 
 function nowIso(value = new Date()) {
@@ -56,7 +78,7 @@ export function createLedger({ transactionId, manifest, account, inventory, now 
     throw new Error('account profile and nonsecret accountId are required');
   }
   const timestamp = nowIso(now);
-  const ledger = {
+  const ledger = withIntegrity({
     ledgerVersion: LEDGER_VERSION,
     transactionId,
     startedAt: timestamp,
@@ -74,7 +96,7 @@ export function createLedger({ transactionId, manifest, account, inventory, now 
     secret: { name: normalizedManifest.worker.credentialSecretName, state: 'not_started' },
     failure: null,
     rollback: { state: 'not_started', actions: [] },
-  };
+  });
   assertNonsecret(ledger);
   return ledger;
 }
@@ -85,21 +107,23 @@ export function recordMutation(ledger, mutation, now = new Date()) {
   const next = clone(ledger);
   next.mutations.push({ ...clone(mutation), recordedAt: nowIso(now) });
   next.updatedAt = nowIso(now);
-  assertNonsecret(next);
-  return next;
+  const signed = withIntegrity(next);
+  assertNonsecret(signed);
+  return signed;
 }
 
 export function updateLedger(ledger, patch, now = new Date()) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('ledger patch must be an object');
   const next = { ...clone(ledger), ...clone(patch), updatedAt: nowIso(now) };
-  assertNonsecret(next);
-  return next;
+  const signed = withIntegrity(next);
+  assertNonsecret(signed);
+  return signed;
 }
 
 export async function persistLedger(path, ledger, sensitiveValues = []) {
   if (typeof path !== 'string' || path.length === 0) throw new Error('ledger path is required');
   if (!ledger || ledger.ledgerVersion !== LEDGER_VERSION) throw new Error(`ledgerVersion must be ${LEDGER_VERSION}`);
-  assertNonsecret(ledger, sensitiveValues);
+  verifyLedgerIntegrity(ledger, sensitiveValues);
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temporaryPath = `${path}.tmp-${process.pid}-${Date.now()}`;
   try {
@@ -116,7 +140,12 @@ export async function persistLedger(path, ledger, sensitiveValues = []) {
 export async function loadLedger(path) {
   const parsed = JSON.parse(await readFile(path, 'utf8'));
   if (!parsed || parsed.ledgerVersion !== LEDGER_VERSION) throw new Error(`ledgerVersion must be ${LEDGER_VERSION}`);
-  assertNonsecret(parsed);
+  verifyLedgerIntegrity(parsed);
   return parsed;
 }
 
+export function verifyLedgerIntegrity(ledger, sensitiveValues = []) {
+  assertNonsecret(ledger, sensitiveValues);
+  assertIntegrity(ledger);
+  return true;
+}

@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import {
   materializeResourceNames,
@@ -6,6 +7,7 @@ import {
 } from '../provisioning/config.js';
 import {
   ProviderCommandError,
+  createProcessRunner,
   createWranglerProvider,
   parseD1List,
   parseVectorizeList,
@@ -58,6 +60,8 @@ describe('candidate Wrangler config', () => {
 
     expect(config.account_id).toBe(ACCOUNT_ID);
     expect(config.name).toBe(resources.worker.name);
+    expect(config.main).toBe('../src/index.js');
+    expect(config.d1_databases[0].migrations_dir).toBe('../migrations');
     expect(config.d1_databases).toEqual([expect.objectContaining({ database_id: 'd1-id-001', binding: 'DB' })]);
     expect(config.vectorize).toEqual([expect.objectContaining({ index_name: resources.vectorize.name, binding: 'VECTOR_INDEX' })]);
     expect(config.ai).toEqual({ binding: 'AI' });
@@ -81,6 +85,7 @@ describe('Wrangler provider adapter', () => {
     const calls = [];
     const runner = async (args, options = {}) => {
       calls.push({ args, options });
+      if (args[0] === 'auth' && args[1] === 'list') return { code: 0, stdout: '│ Profile │ Bound Directories │\n│ meridian │ /Users/jay/Documents/meridian │' };
       if (args[0] === 'whoami') return { code: 0, stdout: JSON.stringify({ loggedIn: true, email: 'redacted@example.test', accounts: [{ id: ACCOUNT_ID, name: 'test', type: 'standard' }] }) };
       if (args[0] === 'd1' && args[1] === 'create') return { code: 0, stdout: `Successfully created DB '${args[2]}'\n${'b'.repeat(8)}-1234-5678-9abc-${'c'.repeat(12)}` };
       if (args[0] === 'vectorize' && args[1] === 'create') return { code: 0, stdout: JSON.stringify({ name: args[2], dimensions: 768, metric: 'cosine' }) };
@@ -117,31 +122,100 @@ describe('Wrangler provider adapter', () => {
     const whoami = calls.find(({ args }) => args[0] === 'whoami');
     expect(whoami.args).toEqual(expect.arrayContaining(['whoami', '--json', '--cwd', '/Users/jay/Documents/meridian']));
     expect(whoami.args).not.toContain('--profile');
+    expect(calls.some(({ args }) => args[0] === 'auth' && args[1] === 'list')).toBe(true);
   });
 
-  it('transfers a secret through stdin and never places it in command arguments', async () => {
+  it('scrubs token-bearing environment variables before launching Wrangler', async () => {
+    let childOptions;
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = { end() {} };
+    const runner = createProcessRunner({
+      binary: 'wrangler',
+      env: {
+        PATH: '/usr/bin',
+        HOME: '/Users/jay',
+        LANG: 'C',
+        MERIDIAN_CORE_TOKEN: 'core-secret',
+        TELEGRAM_BOT_TOKEN: 'telegram-secret',
+        INGEST_TOKEN: 'ingest-secret',
+        CLOUDFLARE_API_TOKEN: 'cloudflare-secret',
+        UNRELATED_VALUE: 'not-needed-by-wrangler',
+      },
+      spawn: (_binary, _args, options) => {
+        childOptions = options;
+        queueMicrotask(() => child.emit('close', 0));
+        return child;
+      },
+    });
+
+    await runner(['whoami']);
+    expect(childOptions.env).toMatchObject({ PATH: '/usr/bin', HOME: '/Users/jay', LANG: 'C' });
+    expect(childOptions.env).not.toHaveProperty('MERIDIAN_CORE_TOKEN');
+    expect(childOptions.env).not.toHaveProperty('TELEGRAM_BOT_TOKEN');
+    expect(childOptions.env).not.toHaveProperty('INGEST_TOKEN');
+    expect(childOptions.env).not.toHaveProperty('CLOUDFLARE_API_TOKEN');
+    expect(childOptions.env).not.toHaveProperty('UNRELATED_VALUE');
+  });
+
+  it('attaches a staged secret to the immutable upload without creating an extra deployment', async () => {
     const { calls, runner } = makeRunner();
     const provider = createWranglerProvider({ runner, profile: 'meridian' });
-    const secret = 'secret-value-that-must-not-leak';
+    const secretFilePath = '/private/ephemeral-secrets.json';
 
-    await provider.putSecret({ workerName: 'meridian-core-tx-001', name: 'MERIDIAN_CORE_TOKEN', value: secret });
+    await provider.uploadCandidate({ workerName: 'meridian-core-tx-001', secretFilePath, message: 'candidate upload' });
 
-    const call = calls.find(({ args }) => args[0] === 'secret');
-    expect(call.args).not.toContain(secret);
-    expect(call.options.input).toBe(`${secret}\n`);
-    expect(call.options.capture).toBe(false);
+    const call = calls.find(({ args }) => args[0] === 'versions' && args[1] === 'upload');
+    expect(call.args).toEqual(expect.arrayContaining(['--secrets-file', secretFilePath]));
+    expect(calls.some(({ args }) => args[0] === 'secret')).toBe(false);
   });
 
   it('uploads and deploys a version without stable tags', async () => {
     const { calls, runner } = makeRunner();
     const provider = createWranglerProvider({ runner, profile: 'meridian' });
     const uploaded = await provider.uploadCandidate({ workerName: 'meridian-core-tx-001', message: 'candidate:sha256:abc' });
-    await provider.deployCandidate({ workerName: 'meridian-core-tx-001', versionId: uploaded.versionId, message: 'candidate promotion' });
+    await provider.deployCandidate({ workerName: 'meridian-core-tx-001', versionId: uploaded.versionId, configPath: 'candidate.jsonc', message: 'candidate promotion' });
 
     const upload = calls.find(({ args }) => args[0] === 'versions' && args[1] === 'upload');
     const deploy = calls.find(({ args }) => args[0] === 'versions' && args[1] === 'deploy');
     expect(upload.args).not.toContain('--tag');
-    expect(deploy.args).toEqual(expect.arrayContaining([`${uploaded.versionId}@100%`, '--yes', '--profile', 'meridian']));
+    expect(deploy.args).toEqual(expect.arrayContaining([`${uploaded.versionId}@100%`, '--yes', '--config', 'candidate.jsonc', '--profile', 'meridian']));
+  });
+
+  it('pins the candidate config on version inspection', async () => {
+    const { calls, runner } = makeRunner();
+    const provider = createWranglerProvider({ runner, profile: 'meridian' });
+    await provider.inspectCandidate({ workerName: 'meridian-core-tx-001', versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee', configPath: 'candidate.jsonc' });
+
+    const view = calls.find(({ args }) => args[0] === 'versions' && args[1] === 'view');
+    expect(view.args).toEqual(expect.arrayContaining(['--config', 'candidate.jsonc', '--profile', 'meridian']));
+  });
+
+  it('rechecks the exact provider ID immediately before a D1 delete', async () => {
+    const calls = [];
+    const runner = async (args) => {
+      calls.push(args);
+      if (args[0] === 'd1' && args[1] === 'list') return { code: 0, stdout: '│ uuid │ name │\n│ d1-target │ target-db │' };
+      return { code: 0, stdout: 'ok' };
+    };
+    const provider = createWranglerProvider({ runner, profile: 'meridian' });
+
+    await provider.deleteD1({ name: 'target-db', providerId: 'd1-target', configPath: 'candidate.jsonc' });
+    expect(calls[1]).toEqual(expect.arrayContaining(['d1', 'delete', 'target-db', '--config', 'candidate.jsonc', '--profile', 'meridian']));
+
+    await expect(provider.deleteD1({ name: 'target-db', providerId: 'replacement-id' })).rejects.toMatchObject({ name: 'ProviderCommandError' });
+    expect(calls.filter((args) => args[0] === 'd1' && args[1] === 'delete')).toHaveLength(1);
+  });
+
+  it('rejects a Vectorize create response whose immutable attributes drift', async () => {
+    const runner = async (args) => {
+      if (args[0] === 'vectorize' && args[1] === 'create') return { code: 0, stdout: JSON.stringify({ name: args[2], dimensions: 384, metric: 'cosine' }) };
+      return { code: 0, stdout: 'ok' };
+    };
+    const provider = createWranglerProvider({ runner, profile: 'meridian' });
+
+    await expect(provider.createVectorize({ name: 'index', dimensions: 768, metric: 'cosine', binding: 'VECTOR_INDEX' })).rejects.toMatchObject({ name: 'ProviderCommandError' });
   });
 
   it('never exposes a raw provider error body', async () => {
