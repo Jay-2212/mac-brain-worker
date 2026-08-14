@@ -129,13 +129,20 @@ describe('Wrangler provider adapter', () => {
 
   it('uses the bound auth directory for whoami because whoami does not accept --profile', async () => {
     const { calls, runner } = makeRunner();
-    const provider = createWranglerProvider({ runner, profile: 'meridian', authDirectory: '/Users/jay/Documents/meridian' });
+    const provider = createWranglerProvider({ runner, profile: 'meridian', authDirectory: '/Users/jay/Documents/meridian', expectedAccountId: ACCOUNT_ID });
     await provider.identify();
 
     const whoami = calls.find(({ args }) => args[0] === 'whoami');
     expect(whoami.args).toEqual(expect.arrayContaining(['whoami', '--json', '--cwd', '/Users/jay/Documents/meridian']));
     expect(whoami.args).not.toContain('--profile');
     expect(calls.some(({ args }) => args[0] === 'auth' && args[1] === 'list')).toBe(true);
+  });
+
+  it('fails closed when the OAuth profile resolves to an unexpected account', async () => {
+    const { runner } = makeRunner();
+    const provider = createWranglerProvider({ runner, profile: 'meridian', expectedAccountId: 'b'.repeat(32) });
+
+    await expect(provider.identify()).rejects.toMatchObject({ name: 'ProviderCommandError' });
   });
 
   it('scrubs token-bearing environment variables before launching Wrangler', async () => {

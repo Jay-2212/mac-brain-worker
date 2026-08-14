@@ -75,7 +75,7 @@
 - `materializeResourceNames(manifest, transactionId) -> { worker, d1, vectorize }`
 - `renderBootstrapConfig({ manifest, accountId, workerName }) -> { text, config }` (account-pinned config before resource creation)
 - `renderCandidateConfig({ manifest, accountId, resources }) -> { text, digest }` (the ephemeral config is written as a child of the selected source root)
-- `createWranglerProvider({ binary, cwd, profile, runner }) -> provider`
+- `createWranglerProvider({ binary, cwd, profile, runner, expectedAccountId }) -> provider`
 - `provider.identify()`, `provider.inspectCapabilities()`, `provider.inventory(names)`
 - `provider.createD1(name, binding)`, `provider.createVectorize(name, dimensions, metric)`
 - `secretSink({ name, value }) -> { secretFilePath, cleanup }` (the value is transferred once and never persisted)

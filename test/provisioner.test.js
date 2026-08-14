@@ -44,11 +44,12 @@ function clone(value) {
 }
 
 class FakeProvider {
-  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true, migrationRetrySafe = false, deleteNoOp = false } = {}) {
+  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true, migrationRetrySafe = false, deleteNoOp = false, deleteReplacement = null } = {}) {
     this.failAt = failAt;
     this.vectorizeAttributesDrift = vectorizeAttributesDrift;
     this.migrationRetrySafe = migrationRetrySafe;
     this.deleteNoOp = deleteNoOp;
+    this.deleteReplacement = deleteReplacement;
     this.calls = [];
     this.configPaths = [];
     this.resources = {
@@ -152,7 +153,9 @@ class FakeProvider {
     this.calls.push({ operation: 'delete-d1', name });
     const current = this.resources.d1.find((resource) => resource.name === name);
     if (current?.providerId !== providerId) throw new Error('provider ID mismatch');
-    if (!this.deleteNoOp) this.resources.d1 = this.resources.d1.filter((resource) => resource.name !== name);
+    if (this.deleteReplacement?.kind === 'd1') {
+      this.resources.d1 = [{ kind: 'd1', name: this.deleteReplacement.name, providerId }];
+    } else if (!this.deleteNoOp) this.resources.d1 = this.resources.d1.filter((resource) => resource.name !== name);
     return { name, state: 'deleted' };
   }
 
@@ -160,7 +163,9 @@ class FakeProvider {
     this.calls.push({ operation: 'delete-vectorize', name });
     const current = this.resources.vectorize.find((resource) => resource.name === name);
     if (current?.providerId !== providerId || current.dimensions !== dimensions || current.metric !== metric) throw new Error('provider attributes mismatch');
-    if (!this.deleteNoOp) this.resources.vectorize = this.resources.vectorize.filter((resource) => resource.name !== name);
+    if (this.deleteReplacement?.kind === 'vectorize') {
+      this.resources.vectorize = [{ kind: 'vectorize', name: this.deleteReplacement.name, providerId, dimensions, metric }];
+    } else if (!this.deleteNoOp) this.resources.vectorize = this.resources.vectorize.filter((resource) => resource.name !== name);
     return { name, state: 'deleted' };
   }
 }
@@ -302,6 +307,15 @@ describe('transactional provisioning', () => {
     expect(provider.calls).toEqual([]);
   });
 
+  it('rejects a caller-supplied ledger whose transaction ID differs from the requested resume ID', async () => {
+    const provider = new FakeProvider();
+    const store = memoryStore();
+    const ledger = createLedger({ transactionId: 'tx-ledger-original', manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+
+    await expect(provision(options(provider, store, 'tx-requested-different', { ledger }))).rejects.toMatchObject({ code: 'transaction_id_mismatch' });
+    expect(provider.calls).toEqual([]);
+  });
+
   it('fails closed when the runtime config path does not contain the rendered account-bound config', async () => {
     const provider = new FakeProvider();
     const store = memoryStore();
@@ -410,6 +424,16 @@ describe('ownership-safe rollback', () => {
     expect(rolledBack.rollback.state).toBe('blocked');
     expect(rolledBack.rollback.actions).toEqual([expect.objectContaining({ resource: 'vectorize', state: 'delete_unverified' })]);
     expect(provider.resources.vectorize).toHaveLength(1);
+  });
+
+  it('blocks rollback when the recorded provider ID survives under another name', async () => {
+    const provider = new FakeProvider({ deleteReplacement: { kind: 'vectorize', name: 'replacement-index' } });
+    const store = memoryStore();
+    const result = await provision(options(provider, store, 'tx-rollback-id-survives'));
+    const rolledBack = await rollback({ ledger: result.ledger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+
+    expect(rolledBack.rollback.state).toBe('blocked');
+    expect(rolledBack.rollback.actions).toEqual([expect.objectContaining({ resource: 'vectorize', state: 'delete_unverified' })]);
   });
 
   it('blocks rollback when the provider identifier no longer matches', async () => {
