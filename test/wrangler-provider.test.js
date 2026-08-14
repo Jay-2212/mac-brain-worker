@@ -87,9 +87,10 @@ describe('candidate Wrangler config', () => {
   it('writes candidate config only to an ephemeral private directory', async () => {
     const artifact = await writeCandidateConfig({ text: '{"name":"candidate"}\n', directory: process.cwd() });
     expect(artifact.path).toMatch(/wrangler\.jsonc$/);
-    expect((await import('node:fs/promises')).readFile(artifact.path, 'utf8')).resolves.toBe('{"name":"candidate"}\n');
+    const { access, readFile } = await import('node:fs/promises');
+    await expect(readFile(artifact.path, 'utf8')).resolves.toBe('{"name":"candidate"}\n');
     await artifact.cleanup();
-    expect((await import('node:fs/promises')).access(artifact.path)).rejects.toThrow();
+    await expect(access(artifact.path)).rejects.toThrow();
   });
 });
 
