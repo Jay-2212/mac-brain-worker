@@ -50,16 +50,17 @@ export function renderCandidateConfig({ manifest, accountId, resources }) {
   const vectorize = requireProviderResource(resources, 'vectorize');
 
   const config = {
-    $schema: './node_modules/wrangler/config-schema.json',
     name: worker.name,
-    main: normalized.worker.entrypoint,
+    // writeCandidateConfig places the ephemeral config in a child directory of
+    // the source checkout, so Wrangler resolves these paths through its parent.
+    main: `../${normalized.worker.entrypoint}`,
     compatibility_date: normalized.worker.compatibilityDate,
     account_id: accountId,
     d1_databases: [{
       binding: normalized.worker.bindings.d1,
       database_name: d1.name,
       database_id: d1.providerId,
-      migrations_dir: normalized.migrations.directory,
+      migrations_dir: `../${normalized.migrations.directory}`,
     }],
     vectorize: [{
       binding: normalized.worker.bindings.vectorize,

@@ -1,4 +1,5 @@
 import { spawn as nodeSpawn } from 'node:child_process';
+import { resolve } from 'node:path';
 import { canonicalJson } from './contract.js';
 
 export class ProviderCommandError extends Error {
@@ -79,11 +80,28 @@ function appendGlobals(args, { profile, configPath, cwd } = {}) {
   return result;
 }
 
+const SAFE_ENVIRONMENT_KEYS = new Set([
+  'CI', 'FORCE_COLOR', 'HOME', 'LANG', 'NO_COLOR', 'PATH', 'PWD', 'SHELL',
+  'TERM', 'TMP', 'TEMP', 'TMPDIR', 'USER', 'XDG_CONFIG_HOME', 'WRANGLER_LOG',
+]);
+const SENSITIVE_ENVIRONMENT_NAME = /(token|secret|password|authorization|api[_-]?key|private[_-]?key|telegram|ingest|bearer|credential)/i;
+
+function safeEnvironment(env) {
+  return Object.fromEntries(Object.entries(env || {}).filter(([key, value]) => (
+    value !== undefined && (SAFE_ENVIRONMENT_KEYS.has(key) || key.startsWith('LC_')) && !SENSITIVE_ENVIRONMENT_NAME.test(key)
+  )));
+}
+
+function assertAuthProfileBinding(output, profile, authDirectory) {
+  if (!profile || !authDirectory) throw new ProviderCommandError('auth profile binding', 0);
+  const row = tableRows(output, ['profile', 'bound directories']).find(({ profile: name }) => name === profile);
+  const expectedDirectory = resolve(authDirectory);
+  const directories = String(row?.['bound directories'] || '').split(/,\s*/).map((value) => value.trim()).filter(Boolean);
+  if (!directories.some((directory) => directory === expectedDirectory)) throw new ProviderCommandError('auth profile binding', 0);
+}
+
 export function createProcessRunner({ binary = 'wrangler', cwd = process.cwd(), env = process.env, spawn = nodeSpawn } = {}) {
-  const safeEnv = { ...env };
-  delete safeEnv.CLOUDFLARE_API_TOKEN;
-  delete safeEnv.CLOUDFLARE_API_KEY;
-  delete safeEnv.CLOUDFLARE_EMAIL;
+  const safeEnv = safeEnvironment(env);
 
   return (args, { input, capture = true } = {}) => new Promise((resolve, reject) => {
     const child = spawn(binary, args, { cwd, env: safeEnv, shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -128,6 +146,8 @@ export function createWranglerProvider({ runner = createProcessRunner(), profile
 
   return {
     async identify() {
+      const authOutput = await invoke('auth list', ['auth', 'list'], { useProfile: false, cwd: authDirectory });
+      assertAuthProfileBinding(authOutput, profile, authDirectory);
       const output = await invoke('whoami', ['whoami', '--json'], { useProfile: false, cwd: authDirectory });
       const identity = parseJson(output, 'whoami');
       const account = identity.accounts?.[0];
@@ -172,13 +192,13 @@ export function createWranglerProvider({ runner = createProcessRunner(), profile
       return capabilities;
     },
 
-    async inventory({ workerName } = {}) {
-      const d1Output = await invoke('d1 list', ['d1', 'list']);
-      const vectorizeOutput = await invoke('vectorize list', ['vectorize', 'list']);
+    async inventory({ workerName, configPath } = {}) {
+      const d1Output = await invoke('d1 list', ['d1', 'list'], { configPath });
+      const vectorizeOutput = await invoke('vectorize list', ['vectorize', 'list'], { configPath });
       let worker = null;
       if (workerName) {
         try {
-          const output = await invoke('worker versions list', ['versions', 'list', '--name', workerName]);
+          const output = await invoke('worker versions list', ['versions', 'list', '--name', workerName], { configPath });
           if (/version id|created:/i.test(output)) worker = { providerId: workerName, name: workerName };
         } catch (error) {
           if (!(error instanceof ProviderCommandError && error.notFound)) throw error;
@@ -197,13 +217,10 @@ export function createWranglerProvider({ runner = createProcessRunner(), profile
     async createVectorize({ name, dimensions, metric, binding, configPath } = {}) {
       const output = await invoke('vectorize create', ['vectorize', 'create', name, '--dimensions', String(dimensions), '--metric', metric, '--json', '--binding', binding, '--update-config=false', '--use-remote=false'], { configPath });
       const parsed = parseJson(output, 'vectorize create');
-      return { kind: 'vectorize', name, providerId: name, dimensions: parsed.dimensions ?? parsed.result?.dimensions ?? dimensions, metric: parsed.metric ?? parsed.result?.metric ?? metric };
-    },
-
-    async putSecret({ workerName, name, value, configPath } = {}) {
-      if (typeof value !== 'string' || value.length === 0) throw new Error('secret value is required in memory');
-      await invoke('secret put', ['secret', 'put', name, '--name', workerName], { input: `${value}\n`, capture: false, configPath });
-      return { name, state: 'stored' };
+      const actualDimensions = parsed.dimensions ?? parsed.result?.dimensions ?? dimensions;
+      const actualMetric = parsed.metric ?? parsed.result?.metric ?? metric;
+      if (actualDimensions !== dimensions || actualMetric !== metric) throw new ProviderCommandError('vectorize create response attributes', 0);
+      return { kind: 'vectorize', name, providerId: name, dimensions: actualDimensions, metric: actualMetric };
     },
 
     async applyMigrations({ databaseName, schemaPath, configPath } = {}) {
@@ -212,32 +229,42 @@ export function createWranglerProvider({ runner = createProcessRunner(), profile
       return { state: 'applied' };
     },
 
-    async uploadCandidate({ workerName, configPath, message } = {}) {
-      const output = await invoke('versions upload', ['versions', 'upload', '--name', workerName, '--message', message], { configPath });
+    async uploadCandidate({ workerName, configPath, message, secretFilePath } = {}) {
+      const args = ['versions', 'upload', '--name', workerName, '--message', message];
+      if (secretFilePath) args.push('--secrets-file', secretFilePath);
+      const output = await invoke('versions upload', args, { configPath });
       const versionId = parseVersionId(output);
       return { workerName, versionId };
     },
 
-    async deployCandidate({ workerName, versionId, message } = {}) {
-      await invoke('versions deploy', ['versions', 'deploy', `${versionId}@100%`, '--name', workerName, '--yes', '--message', message]);
+    async deployCandidate({ workerName, versionId, message, configPath } = {}) {
+      await invoke('versions deploy', ['versions', 'deploy', `${versionId}@100%`, '--name', workerName, '--yes', '--message', message], { configPath });
       return { workerName, versionId, state: 'deployed' };
     },
 
-    async inspectCandidate({ workerName, versionId } = {}) {
-      const output = await invoke('versions view', ['versions', 'view', versionId, '--name', workerName, '--json']);
+    async inspectCandidate({ workerName, versionId, configPath } = {}) {
+      const output = await invoke('versions view', ['versions', 'view', versionId, '--name', workerName, '--json'], { configPath });
       const parsed = parseJson(output, 'versions view');
       const returnedId = jsonVersionId(parsed);
       if (returnedId && returnedId !== versionId) throw new ProviderCommandError('versions view identity', 0);
       return { workerName, versionId: returnedId || versionId, state: 'observed' };
     },
 
-    async deleteD1({ name } = {}) {
-      await invoke('d1 delete', ['d1', 'delete', name, '--skip-confirmation']);
+    async deleteD1({ name, providerId, configPath } = {}) {
+      if (typeof providerId !== 'string' || providerId.length === 0) throw new ProviderCommandError('d1 delete ownership', 0);
+      const current = parseD1List(await invoke('d1 list', ['d1', 'list'], { configPath })).find((resource) => resource.name === name);
+      if (!current || current.providerId !== providerId) throw new ProviderCommandError('d1 delete ownership', 0);
+      await invoke('d1 delete', ['d1', 'delete', name, '--skip-confirmation'], { configPath });
       return { name, state: 'deleted' };
     },
 
-    async deleteVectorize({ name } = {}) {
-      await invoke('vectorize delete', ['vectorize', 'delete', name, '--force']);
+    async deleteVectorize({ name, providerId, dimensions, metric, configPath } = {}) {
+      if (typeof providerId !== 'string' || providerId.length === 0) throw new ProviderCommandError('vectorize delete ownership', 0);
+      const current = parseVectorizeList(await invoke('vectorize list', ['vectorize', 'list'], { configPath })).find((resource) => resource.name === name);
+      if (!current || current.providerId !== providerId || (dimensions !== undefined && current.dimensions !== dimensions) || (metric !== undefined && current.metric !== metric)) {
+        throw new ProviderCommandError('vectorize delete ownership', 0);
+      }
+      await invoke('vectorize delete', ['vectorize', 'delete', name, '--force'], { configPath });
       return { name, state: 'deleted' };
     },
 

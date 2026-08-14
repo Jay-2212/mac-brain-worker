@@ -1,6 +1,7 @@
 import { materializeResourceNames, renderCandidateConfig } from './config.js';
+import { computeArtifactDigest } from './artifact.js';
 import { createCandidate, validateReleaseManifest, verifyCandidate } from './contract.js';
-import { createLedger, recordMutation, updateLedger } from './ledger.js';
+import { createLedger, recordMutation, updateLedger, verifyLedgerIntegrity } from './ledger.js';
 import { withGeneratedBearerSecret } from './secrets.js';
 
 export class ProvisioningError extends Error {
@@ -52,6 +53,12 @@ function pendingCreateIntent(ledger, kind) {
 
 function pendingMutation(ledger, operation) {
   return ledger.mutations.some((mutation) => mutation.operation === operation && mutation.status === 'started');
+}
+
+function hasSucceededCreation(ledger, kind, resource) {
+  return ledger.mutations.some((mutation) => (
+    mutation.operation === `create-${kind}` && mutation.status === 'succeeded' && resourceMatches(mutation.resource, resource)
+  ));
 }
 
 function capabilityAvailable(capabilities, key) {
@@ -136,6 +143,9 @@ async function createResource({ kind, ledger, plan, inventory, provider, store, 
   if (!resource || resource.name !== plan[kind].name || typeof resource.providerId !== 'string' || resource.providerId.length === 0) {
     throw new ProvisioningError('provider_identity_invalid', operation);
   }
+  if (kind === 'vectorize' && (resource.dimensions !== plan.vectorize.dimensions || resource.metric !== plan.vectorize.metric)) {
+    throw new ProvisioningError('provider_identity_invalid', operation);
+  }
   const owned = { ...clone(resource), createdByTransaction: true };
   next = updateLedger(next, { created: { ...next.created, [kind]: owned } }, now(clock));
   next = setMutation(next, `create-${kind}`, 'succeeded', owned, clock);
@@ -143,8 +153,17 @@ async function createResource({ kind, ledger, plan, inventory, provider, store, 
   return { ledger: next, resource: owned };
 }
 
-async function provisionInternal({ manifest, transactionId, provider, ledgerStore, configPath, secretSink, validationRunner, clock, existingLedger }) {
+async function provisionInternalBody({ manifest, transactionId, provider, ledgerStore, configPath, secretSink, validationRunner, clock, existingLedger, setSecretTransfer, sourceRoot }) {
   const normalizedManifest = validateReleaseManifest(manifest);
+  if (sourceRoot !== undefined) {
+    let actualDigest;
+    try {
+      actualDigest = await computeArtifactDigest(sourceRoot);
+    } catch {
+      throw new ProvisioningError('source_digest_unavailable', 'source-digest');
+    }
+    if (actualDigest !== normalizedManifest.artifact.sourceDigest) throw new ProvisioningError('source_digest_mismatch', 'source-digest');
+  }
   if (!provider || typeof provider.identify !== 'function' || typeof provider.inspectCapabilities !== 'function' || typeof provider.inventory !== 'function') {
     throw new ProvisioningError('provider_interface_invalid', 'provider');
   }
@@ -175,6 +194,7 @@ async function provisionInternal({ manifest, transactionId, provider, ledgerStor
   let plan = materializedPlan(normalizedManifest, effectiveTransactionId, ledger);
   checkCollisions({ inventory, plan, ledger });
   const initialConfigPath = typeof configPath === 'string' ? configPath : undefined;
+  let secretTransfer = null;
 
   const d1Result = await createResource({
     kind: 'd1', ledger, plan, inventory, provider, store: ledgerStore, clock,
@@ -214,20 +234,28 @@ async function provisionInternal({ manifest, transactionId, provider, ledgerStor
   ledger = updateLedger(ledger, { candidate, config: { digest: rendered.digest }, state: 'provisioning' }, now(clock));
   await save(ledgerStore, ledger);
 
-  if (ledger.secret.state === 'not_started' || ledger.secret.state === 'failed') {
-    if (typeof secretSink !== 'function') throw new ProvisioningError('secret_sink_required', 'put-secret');
+  if (ledger.secret.state === 'not_started') {
+    if (typeof secretSink !== 'function') throw new ProvisioningError('secret_sink_required', 'stage-secret');
     ledger = updateLedger(ledger, { secret: { ...ledger.secret, state: 'transferring' } }, now(clock));
     await save(ledgerStore, ledger);
+    let transfer;
     try {
-      await withGeneratedBearerSecret(async ({ name, take }) => secretSink({ name, value: take(), workerName: plan.worker.name, configPath: runtimeConfigPath }), { name: normalizedManifest.worker.credentialSecretName });
+      transfer = await withGeneratedBearerSecret(async ({ name, take }) => secretSink({ name, value: take(), workerName: plan.worker.name, configPath: runtimeConfigPath }), { name: normalizedManifest.worker.credentialSecretName });
     } catch (error) {
-      throw operationError(error, 'put-secret');
+      throw operationError(error, 'stage-secret');
     }
-    ledger = updateLedger(ledger, { secret: { name: normalizedManifest.worker.credentialSecretName, state: 'stored' } }, now(clock));
-    ledger = setMutation(ledger, 'put-secret', 'succeeded', { name: normalizedManifest.worker.credentialSecretName }, clock);
+    if (!transfer || typeof transfer !== 'object' || Array.isArray(transfer) || typeof transfer.secretFilePath !== 'string' || transfer.secretFilePath.length === 0) {
+      throw new ProvisioningError('secret_transfer_invalid', 'stage-secret');
+    }
+    secretTransfer = transfer;
+    setSecretTransfer?.(transfer);
+    ledger = updateLedger(ledger, { secret: { name: normalizedManifest.worker.credentialSecretName, state: 'staged' } }, now(clock));
+    ledger = setMutation(ledger, 'stage-secret', 'succeeded', { name: normalizedManifest.worker.credentialSecretName }, clock);
     await save(ledgerStore, ledger);
-  } else if (ledger.secret.state === 'transferring') {
-    throw new ProvisioningError('uncertain_secret_state', 'put-secret');
+  } else if (ledger.secret.state === 'staged' || ledger.secret.state === 'transferring') {
+    throw new ProvisioningError('uncertain_secret_state', 'stage-secret');
+  } else if (ledger.secret.state !== 'stored') {
+    throw new ProvisioningError('invalid_secret_state', 'stage-secret');
   }
 
   if (ledger.migrations.state !== 'applied') {
@@ -263,13 +291,19 @@ async function provisionInternal({ manifest, transactionId, provider, ledgerStor
       await save(ledgerStore, ledger);
       let uploaded;
       try {
-        uploaded = await provider.uploadCandidate({ workerName: plan.worker.name, configPath: runtimeConfigPath, message: `Meridian candidate ${candidate.artifact.candidateDigest}` });
+        uploaded = await provider.uploadCandidate({
+          workerName: plan.worker.name,
+          configPath: runtimeConfigPath,
+          secretFilePath: secretTransfer?.secretFilePath,
+          message: `Meridian candidate ${candidate.artifact.candidateDigest}`,
+        });
       } catch (error) {
         throw operationError(error, 'upload');
       }
       if (!uploaded || uploaded.workerName !== plan.worker.name || typeof uploaded.versionId !== 'string') throw new ProvisioningError('provider_identity_invalid', 'upload-candidate');
       ledger = updateLedger(ledger, {
         created: ledger.created.worker ? ledger.created : { ...ledger.created, worker: { ...plan.worker, createdByTransaction: true } },
+        secret: { name: normalizedManifest.worker.credentialSecretName, state: 'stored' },
         deployment: { workerName: plan.worker.name, versionId: uploaded.versionId, state: 'uploaded' },
       }, now(clock));
       ledger = setMutation(ledger, 'upload-candidate', 'succeeded', { workerName: plan.worker.name, versionId: uploaded.versionId }, clock);
@@ -279,7 +313,7 @@ async function provisionInternal({ manifest, transactionId, provider, ledgerStor
       ledger = setMutation(ledger, 'deploy-candidate', 'started', { workerName: plan.worker.name, versionId: ledger.deployment.versionId }, clock);
       await save(ledgerStore, ledger);
       try {
-        await provider.deployCandidate({ workerName: plan.worker.name, versionId: ledger.deployment.versionId, message: `Meridian candidate ${candidate.artifact.candidateDigest}` });
+        await provider.deployCandidate({ workerName: plan.worker.name, versionId: ledger.deployment.versionId, configPath: runtimeConfigPath, message: `Meridian candidate ${candidate.artifact.candidateDigest}` });
       } catch (error) {
         throw operationError(error, 'deploy');
       }
@@ -291,7 +325,7 @@ async function provisionInternal({ manifest, transactionId, provider, ledgerStor
 
   let observed;
   try {
-    observed = await provider.inspectCandidate({ workerName: plan.worker.name, versionId: ledger.deployment.versionId });
+    observed = await provider.inspectCandidate({ workerName: plan.worker.name, versionId: ledger.deployment.versionId, configPath: runtimeConfigPath });
   } catch (error) {
     throw operationError(error, 'inspect-candidate');
   }
@@ -310,6 +344,26 @@ async function provisionInternal({ manifest, transactionId, provider, ledgerStor
     await save(ledgerStore, ledger);
   }
   return { ledger, candidate, renderedConfig: rendered };
+}
+
+async function provisionInternal(options) {
+  let secretTransfer = null;
+  try {
+    return await provisionInternalBody({
+      ...options,
+      setSecretTransfer(transfer) {
+        secretTransfer = transfer;
+      },
+    });
+  } finally {
+    if (typeof secretTransfer?.cleanup === 'function') {
+      try {
+        await secretTransfer.cleanup();
+      } catch {
+        throw new ProvisioningError('secret_cleanup_failed', 'cleanup-secret');
+      }
+    }
+  }
 }
 
 export async function provision(options) {
@@ -341,15 +395,25 @@ function rollbackAction(ledger, action, clock) {
   return next;
 }
 
-export async function rollback({ ledger, provider, ledgerStore, clock = () => new Date().toISOString() }) {
+export async function rollback({ ledger, provider, ledgerStore, configPath, clock = () => new Date().toISOString() }) {
   if (!ledger || !provider || !ledgerStore) throw new Error('ledger, provider, and ledgerStore are required');
+  try {
+    verifyLedgerIntegrity(ledger);
+  } catch {
+    throw new ProvisioningError('ledger_integrity_invalid', 'rollback');
+  }
+  if (typeof provider.identify !== 'function') throw new ProvisioningError('provider_interface_invalid', 'rollback');
+  const identity = await provider.identify();
+  if (identity?.accountId !== ledger.account.accountId || identity?.profile !== ledger.account.profile) {
+    throw new ProvisioningError('account_context_changed', 'rollback');
+  }
   if (ledger.rollback.state === 'rolled_back') return ledger;
   let next = updateLedger(ledger, { rollback: { ...ledger.rollback, state: 'running' } }, now(clock));
   await save(ledgerStore, next);
   const workerName = next.created.worker?.name || materializeResourceNames(next.manifest, next.transactionId).worker.name;
   let inventory;
   try {
-    inventory = await provider.inventory({ workerName });
+    inventory = await provider.inventory({ workerName, configPath });
   } catch {
     next = updateLedger(next, { rollback: { ...next.rollback, state: 'failed' } }, now(clock));
     await save(ledgerStore, next);
@@ -359,6 +423,18 @@ export async function rollback({ ledger, provider, ledgerStore, clock = () => ne
   for (const kind of ['vectorize', 'd1']) {
     const owned = next.created[kind];
     if (!owned || owned.createdByTransaction !== true) continue;
+    if (findNamed(next.preExisting?.[kind], owned.name)) {
+      next = rollbackAction(next, { resource: kind, name: owned.name, state: 'pre_existing_resource' }, clock);
+      next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
+      await save(ledgerStore, next);
+      return next;
+    }
+    if (!hasSucceededCreation(next, kind, owned)) {
+      next = rollbackAction(next, { resource: kind, name: owned.name, state: 'ownership_unproven' }, clock);
+      next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
+      await save(ledgerStore, next);
+      return next;
+    }
     const current = findNamed(inventory[kind], owned.name);
     if (!current) {
       next = rollbackAction(next, { resource: kind, name: owned.name, state: 'already_absent' }, clock);
@@ -372,11 +448,14 @@ export async function rollback({ ledger, provider, ledgerStore, clock = () => ne
       return next;
     }
     try {
-      if (kind === 'vectorize') await provider.deleteVectorize({ name: owned.name, providerId: owned.providerId });
-      else await provider.deleteD1({ name: owned.name, providerId: owned.providerId });
+      if (kind === 'vectorize') {
+        await provider.deleteVectorize({ name: owned.name, providerId: owned.providerId, dimensions: owned.dimensions, metric: owned.metric, configPath });
+      } else {
+        await provider.deleteD1({ name: owned.name, providerId: owned.providerId, configPath });
+      }
       next = rollbackAction(next, { resource: kind, name: owned.name, providerId: owned.providerId, state: 'deleted' }, clock);
       await save(ledgerStore, next);
-      inventory = await provider.inventory({ workerName });
+      inventory = await provider.inventory({ workerName, configPath });
     } catch {
       next = rollbackAction(next, { resource: kind, name: owned.name, state: 'delete_failed' }, clock);
       next = updateLedger(next, { rollback: { ...next.rollback, state: 'failed' } }, now(clock));

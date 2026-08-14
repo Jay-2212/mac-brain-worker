@@ -55,6 +55,7 @@
 - `loadLedger(path) -> ledger`
 - `rollbackRecord(ledger, patch) -> ledger`
 - `withGeneratedBearerSecret(consumer, options) -> Promise<result>`
+- `writeEphemeralSecretsFile({ name, value }) -> { secretFilePath, cleanup }`
 
 - [ ] **Step 1: Write failing tests** for ledger shape, atomic persistence, mode `0600`, secret-key/value rejection, and no absolute path/raw provider body persistence.
 - [ ] **Step 2: Run the focused tests** and confirm the expected missing-module failure.
@@ -72,18 +73,18 @@
 
 **Interfaces:**
 - `materializeResourceNames(manifest, transactionId) -> { worker, d1, vectorize }`
-- `renderCandidateConfig({ manifest, accountId, resources, sourceRoot }) -> { text, digest }`
+- `renderCandidateConfig({ manifest, accountId, resources }) -> { text, digest }` (the ephemeral config is written as a child of the selected source root)
 - `createWranglerProvider({ binary, cwd, profile, runner }) -> provider`
 - `provider.identify()`, `provider.inspectCapabilities()`, `provider.inventory(names)`
 - `provider.createD1(name, binding)`, `provider.createVectorize(name, dimensions, metric)`
-- `provider.putSecret({ workerName, name, value, configPath })`
+- `secretSink({ name, value }) -> { secretFilePath, cleanup }` (the value is transferred once and never persisted)
 - `provider.applyMigrations({ dbName, schemaPath, migrationsDir, configPath })`
-- `provider.uploadCandidate({ configPath, workerName, message })`
+- `provider.uploadCandidate({ configPath, workerName, secretFilePath, message })`
 - `provider.deployCandidate({ workerName, versionId, message })`
 - `provider.inspectCandidate({ workerName, versionId })`
 - `provider.deleteD1(name)`, `provider.deleteVectorize(name)`
 
-- [ ] **Step 1: Write failing config/provider tests** for exact binding identifiers, account pinning, absence of Workflow/Telegram entries, unique-name materialization, stdin secret transfer, noninteractive create/delete/migration flags, immutable upload/deploy commands, and safe errors without provider raw bodies.
+- [ ] **Step 1: Write failing config/provider tests** for exact binding identifiers, account pinning, absence of Workflow/Telegram entries, unique-name materialization, ephemeral secrets-file transfer, noninteractive create/delete/migration flags, immutable upload/deploy commands, and safe errors without provider raw bodies.
 - [ ] **Step 2: Run the focused tests** and confirm they fail before implementation.
 - [ ] **Step 3: Implement config rendering** as ephemeral JSON/JSONC-compatible Wrangler config containing only the Core contract's Worker, D1, Vectorize, AI, secret name, schema, and migration information. Do not edit `wrangler.toml`.
 - [ ] **Step 4: Implement the subprocess runner** without a shell. Capture output only when parsing a known structured result; discard provider stderr and throw stable operation/exit-code errors. Send secrets through stdin, never args.

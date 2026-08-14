@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -8,7 +8,7 @@ import {
   persistLedger,
   recordMutation,
 } from '../provisioning/ledger.js';
-import { withGeneratedBearerSecret } from '../provisioning/secrets.js';
+import { withGeneratedBearerSecret, writeEphemeralSecretsFile } from '../provisioning/secrets.js';
 
 const MANIFEST = {
   kind: 'meridian-release-manifest',
@@ -87,6 +87,19 @@ describe('nonsecret transaction ledger', () => {
     await expect(persistLedger(path, { ...ledger, secretValue: 'real-secret-value' }, ['real-secret-value'])).rejects.toThrow(/secret/i);
     await rm(root, { recursive: true, force: true });
   });
+
+  it('fails closed when a persisted ledger is edited after its integrity digest is recorded', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-ledger-integrity-'));
+    const path = join(root, 'transaction.json');
+    const ledger = createLedger({ transactionId: 'tx-ledger-integrity', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY, now: '2026-08-14T12:00:00.000Z' });
+    await persistLedger(path, ledger);
+    const edited = JSON.parse(await readFile(path, 'utf8'));
+    edited.state = 'validated';
+    await writeFile(path, `${JSON.stringify(edited)}\n`);
+
+    await expect(loadLedger(path)).rejects.toThrow(/integrity/i);
+    await rm(root, { recursive: true, force: true });
+  });
 });
 
 describe('one-shot bearer secret handoff', () => {
@@ -105,5 +118,21 @@ describe('one-shot bearer secret handoff', () => {
 
     expect(result).toEqual({ providerStored: true });
     expect(JSON.stringify(result)).not.toContain(transferred);
+  });
+
+  it('writes a private one-shot Wrangler secrets file and removes it on cleanup', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-secret-'));
+    const artifact = await writeEphemeralSecretsFile({
+      name: 'MERIDIAN_CORE_TOKEN',
+      value: 'ephemeral-secret-value',
+      directory: root,
+    });
+
+    expect((await stat(artifact.secretFilePath)).mode & 0o777).toBe(0o600);
+    expect(await readFile(artifact.secretFilePath, 'utf8')).toContain('ephemeral-secret-value');
+    expect(JSON.stringify({ secretFilePath: artifact.secretFilePath })).not.toContain('ephemeral-secret-value');
+    await artifact.cleanup();
+    await expect(stat(artifact.secretFilePath)).rejects.toThrow();
+    await rm(root, { recursive: true, force: true });
   });
 });

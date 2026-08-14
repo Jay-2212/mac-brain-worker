@@ -16,6 +16,8 @@ export class ContractError extends Error {
   }
 }
 
+const BINDING_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,31}$/;
+
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -32,6 +34,12 @@ function requiredString(parent, key) {
     throw new ContractError(`${key} must be a non-empty string`);
   }
   return value;
+}
+
+function assertExactKeys(parent, allowed, field) {
+  const allowedKeys = new Set(allowed);
+  const unknown = Object.keys(parent).filter((key) => !allowedKeys.has(key));
+  if (unknown.length > 0) throw new ContractError(`${field} contains unknown field ${unknown[0]}`);
 }
 
 function requiredInteger(parent, key, { min = 0 } = {}) {
@@ -116,6 +124,7 @@ function clone(value) {
 export function validateReleaseManifest(input) {
   if (!isRecord(input)) throw new ContractError('manifest must be an object');
   const manifest = clone(input);
+  assertExactKeys(manifest, ['kind', 'manifestVersion', 'releaseVersion', 'apiVersion', 'schemaVersion', 'profile', 'workersAI', 'compatibility', 'worker', 'resources', 'migrations', 'artifact'], 'manifest');
 
   if (manifest.kind !== RELEASE_MANIFEST_KIND) throw new ContractError(`kind must be ${RELEASE_MANIFEST_KIND}`);
   if (manifest.manifestVersion !== CONTRACT_VERSION) throw new ContractError(`manifestVersion must be ${CONTRACT_VERSION}`);
@@ -126,32 +135,42 @@ export function validateReleaseManifest(input) {
   requiredString(manifest, 'schemaVersion');
 
   const profile = requiredRecord(manifest, 'profile');
+  assertExactKeys(profile, ['name', 'modules'], 'profile');
   requiredString(profile, 'name');
   if (!Array.isArray(profile.modules) || profile.modules.length === 0 || profile.modules.some((module) => typeof module !== 'string' || module.length === 0)) {
     throw new ContractError('profile.modules must contain at least one module name');
   }
 
   const workersAI = requiredRecord(manifest, 'workersAI');
+  assertExactKeys(workersAI, ['model', 'vectorDimensions'], 'workersAI');
   requiredString(workersAI, 'model');
   requiredInteger(workersAI, 'vectorDimensions', { min: 1 });
 
   const compatibility = requiredRecord(manifest, 'compatibility');
+  assertExactKeys(compatibility, ['macOrchestrator', 'migrations'], 'compatibility');
   const macOrchestrator = requiredRecord(compatibility, 'macOrchestrator');
+  assertExactKeys(macOrchestrator, ['min', 'max'], 'compatibility.macOrchestrator');
   requiredString(macOrchestrator, 'min');
   requiredString(macOrchestrator, 'max');
   const migrations = requiredRecord(compatibility, 'migrations');
+  assertExactKeys(migrations, ['min', 'max'], 'compatibility.migrations');
   const migrationMin = requiredInteger(migrations, 'min');
   const migrationMax = requiredInteger(migrations, 'max');
   if (migrationMin > migrationMax) throw new ContractError('compatibility.migrations.min must not exceed max');
 
   const worker = requiredRecord(manifest, 'worker');
+  assertExactKeys(worker, ['namePrefix', 'entrypoint', 'compatibilityDate', 'bindings', 'credentialSecretName'], 'worker');
   assertNamePrefix(requiredString(worker, 'namePrefix'), 'worker.namePrefix');
   assertRelativePath(requiredString(worker, 'entrypoint'), 'worker.entrypoint');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(requiredString(worker, 'compatibilityDate'))) {
     throw new ContractError('worker.compatibilityDate must be YYYY-MM-DD');
   }
   const bindings = requiredRecord(worker, 'bindings');
-  for (const key of ['d1', 'vectorize', 'ai']) requiredString(bindings, key);
+  assertExactKeys(bindings, ['d1', 'vectorize', 'ai'], 'worker.bindings');
+  for (const key of ['d1', 'vectorize', 'ai']) {
+    const binding = requiredString(bindings, key);
+    if (!BINDING_NAME_PATTERN.test(binding)) throw new ContractError(`worker.bindings.${key} must be an uppercase identifier`);
+  }
   const forbiddenBinding = Object.keys(bindings).find((key) => FORBIDDEN_TERMS.some((term) => key.toLowerCase().includes(term)));
   if (forbiddenBinding) throw new ContractError(`worker.bindings must not reference ${forbiddenBinding}`);
   if (Object.keys(bindings).some((key) => !['d1', 'vectorize', 'ai'].includes(key))) {
@@ -161,9 +180,12 @@ export function validateReleaseManifest(input) {
   if (!SECRET_NAME_PATTERN.test(credentialSecretName)) throw new ContractError('worker.credentialSecretName must be an uppercase secret name');
 
   const resources = requiredRecord(manifest, 'resources');
+  assertExactKeys(resources, ['d1', 'vectorize'], 'resources');
   const d1 = requiredRecord(resources, 'd1');
+  assertExactKeys(d1, ['namePrefix'], 'resources.d1');
   assertNamePrefix(requiredString(d1, 'namePrefix'), 'resources.d1.namePrefix');
   const vectorize = requiredRecord(resources, 'vectorize');
+  assertExactKeys(vectorize, ['namePrefix', 'dimensions', 'metric'], 'resources.vectorize');
   assertNamePrefix(requiredString(vectorize, 'namePrefix'), 'resources.vectorize.namePrefix');
   const vectorDimensions = requiredInteger(vectorize, 'dimensions', { min: 1 });
   if (vectorDimensions !== workersAI.vectorDimensions) {
@@ -175,10 +197,12 @@ export function validateReleaseManifest(input) {
   }
 
   const migrationPaths = requiredRecord(manifest, 'migrations');
+  assertExactKeys(migrationPaths, ['schemaPath', 'directory'], 'migrations');
   assertRelativePath(requiredString(migrationPaths, 'schemaPath'), 'migrations.schemaPath');
   assertRelativePath(requiredString(migrationPaths, 'directory'), 'migrations.directory');
 
   const artifact = requiredRecord(manifest, 'artifact');
+  assertExactKeys(artifact, ['sourceDigest', 'configDigest'], 'artifact');
   assertDigest(artifact.sourceDigest, 'artifact.sourceDigest');
   if (artifact.configDigest !== undefined) assertDigest(artifact.configDigest, 'artifact.configDigest');
 
