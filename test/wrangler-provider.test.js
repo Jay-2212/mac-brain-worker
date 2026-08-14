@@ -309,5 +309,6 @@ describe('Wrangler output parsers', () => {
     expect(() => parseD1List('ok')).toThrow(/response parsing|provider/i);
     expect(() => parseD1List('│ uuid │ name │\n│ only-one-cell │')).toThrow(/response parsing|provider/i);
     expect(() => parseVectorizeList('│ name │ dimensions │ metric │\n│ idx-1 │ not-a-number │ cosine │')).toThrow(/response parsing|provider/i);
+    expect(() => parseVectorizeList('│ name │ dimensions │ metric │\n│ idx-1 │ 768foo │ cosine │')).toThrow(/response parsing|provider/i);
   });
 });
