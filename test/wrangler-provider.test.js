@@ -218,6 +218,29 @@ describe('Wrangler provider adapter', () => {
     await expect(provider.createVectorize({ name: 'index', dimensions: 768, metric: 'cosine', binding: 'VECTOR_INDEX' })).rejects.toMatchObject({ name: 'ProviderCommandError' });
   });
 
+  it('rejects Vectorize responses that omit identity or immutable attributes', async () => {
+    const responses = [
+      { dimensions: 768, metric: 'cosine' },
+      { name: 'different-index', dimensions: 768, metric: 'cosine' },
+    ];
+    for (const response of responses) {
+      const runner = async (args) => args[0] === 'vectorize' && args[1] === 'create'
+        ? { code: 0, stdout: JSON.stringify(response) }
+        : { code: 0, stdout: 'ok' };
+      const provider = createWranglerProvider({ runner, profile: 'meridian' });
+      await expect(provider.createVectorize({ name: 'index', dimensions: 768, metric: 'cosine', binding: 'VECTOR_INDEX' })).rejects.toMatchObject({ name: 'ProviderCommandError' });
+    }
+  });
+
+  it('rejects a version inspection response without the requested immutable version ID', async () => {
+    const runner = async (args) => args[0] === 'versions' && args[1] === 'view'
+      ? { code: 0, stdout: JSON.stringify({ name: 'meridian-core-tx-001' }) }
+      : { code: 0, stdout: 'ok' };
+    const provider = createWranglerProvider({ runner, profile: 'meridian' });
+
+    await expect(provider.inspectCandidate({ workerName: 'meridian-core-tx-001', versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee' })).rejects.toMatchObject({ name: 'ProviderCommandError' });
+  });
+
   it('never exposes a raw provider error body', async () => {
     const runner = async () => ({ code: 1, stdout: 'document contents', stderr: 'provider body contains document contents' });
     const provider = createWranglerProvider({ runner, profile: 'meridian' });

@@ -217,10 +217,12 @@ export function createWranglerProvider({ runner = createProcessRunner(), profile
     async createVectorize({ name, dimensions, metric, binding, configPath } = {}) {
       const output = await invoke('vectorize create', ['vectorize', 'create', name, '--dimensions', String(dimensions), '--metric', metric, '--json', '--binding', binding, '--update-config=false', '--use-remote=false'], { configPath });
       const parsed = parseJson(output, 'vectorize create');
-      const actualDimensions = parsed.dimensions ?? parsed.result?.dimensions ?? dimensions;
-      const actualMetric = parsed.metric ?? parsed.result?.metric ?? metric;
-      if (actualDimensions !== dimensions || actualMetric !== metric) throw new ProviderCommandError('vectorize create response attributes', 0);
-      return { kind: 'vectorize', name, providerId: name, dimensions: actualDimensions, metric: actualMetric };
+      const response = parsed.result && typeof parsed.result === 'object' ? parsed.result : parsed;
+      const actualName = response.name;
+      const actualDimensions = response.dimensions;
+      const actualMetric = response.metric;
+      if (actualName !== name || actualDimensions !== dimensions || actualMetric !== metric) throw new ProviderCommandError('vectorize create response attributes', 0);
+      return { kind: 'vectorize', name: actualName, providerId: actualName, dimensions: actualDimensions, metric: actualMetric };
     },
 
     async applyMigrations({ databaseName, schemaPath, configPath } = {}) {
@@ -246,8 +248,8 @@ export function createWranglerProvider({ runner = createProcessRunner(), profile
       const output = await invoke('versions view', ['versions', 'view', versionId, '--name', workerName, '--json'], { configPath });
       const parsed = parseJson(output, 'versions view');
       const returnedId = jsonVersionId(parsed);
-      if (returnedId && returnedId !== versionId) throw new ProviderCommandError('versions view identity', 0);
-      return { workerName, versionId: returnedId || versionId, state: 'observed' };
+      if (returnedId !== versionId) throw new ProviderCommandError('versions view identity', 0);
+      return { workerName, versionId: returnedId, state: 'observed' };
     },
 
     async deleteD1({ name, providerId, configPath } = {}) {

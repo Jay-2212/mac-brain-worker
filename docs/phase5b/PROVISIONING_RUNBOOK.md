@@ -68,7 +68,7 @@ The minimum shape is:
 }
 ```
 
-The digest in a real candidate must be computed from the exact source/artifact input. The sample is shape-only. Manifest validation rejects absolute paths, Telegram/Workflow references, unknown Core bindings, illegal names, and model/vector dimension drift.
+The digest in a real candidate must be computed from the exact source/artifact input. The sample is shape-only. Provisioning requires the source root and rejects digest drift before provider mutation. Manifest validation rejects absolute paths, Telegram/Workflow references, unknown fields, invalid binding identifiers, illegal names, and model/vector dimension drift.
 
 ## Candidate provisioning
 
@@ -99,7 +99,7 @@ The transaction order is:
 8. inspect the deployed version and run an injected validation suite when supplied;
 9. persist only nonsecret candidate, deployment, validation, and ownership state.
 
-The independent branch can reach `candidate_deployed`/`pending_acceptance` without a Core-specific validation runner. It must not call that state production-ready. The integration/acceptance chain supplies auth-negative, synthetic ingest/search/delete, health, diagnostics, and semantic-query checks against the actual Phase-5A contract.
+The independent branch can reach `candidate_deployed`/`pending_acceptance` without a Core-specific validation runner. It must not call that state production-ready. A failed pre-upload migration can be retried because the D1 schema/migration operation is required to be retry-safe; an upload-started or uncertain secret state blocks automatic retry. The integration/acceptance chain supplies auth-negative, synthetic ingest/search/delete, health, diagnostics, and semantic-query checks against the actual Phase-5A contract.
 
 ## Rollback
 

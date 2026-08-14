@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { computeArtifactDigest } from '../provisioning/artifact.js';
 import { materializeResourceNames } from '../provisioning/config.js';
 import { createLedger, recordMutation, updateLedger } from '../provisioning/ledger.js';
@@ -28,10 +28,16 @@ const MANIFEST = {
     vectorize: { namePrefix: 'meridian-index', dimensions: 768, metric: 'cosine' },
   },
   migrations: { schemaPath: 'schema.sql', directory: 'migrations' },
-  artifact: { sourceDigest: `sha256:${'a'.repeat(64)}` },
+  artifact: { sourceDigest: 'sha256:0b9ca6928dc3fb4d0e64981ded95c05c467fde7ffa9019dd5a7ee28fef4147dd' },
 };
 
 const ACCOUNT = { profile: 'meridian', accountId: 'a'.repeat(32) };
+const temporaryConfigRoots = [];
+const ARTIFACT_ROOT = new URL('./fixtures/phase5b-artifact', import.meta.url).pathname;
+
+afterEach(async () => {
+  await Promise.all(temporaryConfigRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
 
 function clone(value) {
   return structuredClone(value);
@@ -152,10 +158,17 @@ function memoryStore() {
 function options(provider, store, transactionId = 'tx-provision-001', extra = {}) {
   return {
     manifest: MANIFEST,
+    sourceRoot: ARTIFACT_ROOT,
     transactionId,
     provider,
     ledgerStore: store,
-    configPath: 'candidate.jsonc',
+    configPath: async ({ text }) => {
+      const root = await mkdtemp(join(tmpdir(), 'meridian-provision-config-'));
+      temporaryConfigRoots.push(root);
+      const path = join(root, 'wrangler.jsonc');
+      await writeFile(path, text);
+      return path;
+    },
     secretSink: ({ name, value }) => provider.stageSecret({ name, value }),
     validationRunner: async () => ({ complete: true, checks: [
       { name: 'auth-negative', status: 'passed' },
@@ -234,6 +247,58 @@ describe('transactional provisioning', () => {
     expect(result.ledger.state).toBe('validated');
     expect(provider.calls.filter((call) => call === 'create-d1')).toHaveLength(1);
     expect(provider.calls.filter((call) => call === 'create-vectorize')).toHaveLength(2);
+  });
+
+  it('rejects a resume when any release-manifest field changes', async () => {
+    const provider = new FakeProvider({ failAt: 'vectorize' });
+    const store = memoryStore();
+    await expect(provision(options(provider, store, 'tx-resume-manifest-001'))).rejects.toBeTruthy();
+    provider.failAt = null;
+
+    const changedManifest = {
+      ...MANIFEST,
+      worker: { ...MANIFEST.worker, entrypoint: 'src/changed-index.js' },
+    };
+    await expect(provision(options(provider, store, 'tx-resume-manifest-001', { manifest: changedManifest }))).rejects.toMatchObject({ code: 'manifest_changed' });
+    expect(provider.calls.filter((call) => call === 'create-vectorize')).toHaveLength(1);
+  });
+
+  it('rejects a caller-supplied ledger whose integrity digest is stale', async () => {
+    const provider = new FakeProvider();
+    const store = memoryStore();
+    const ledger = createLedger({ transactionId: 'tx-invalid-ledger-001', manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+    ledger.created.d1 = { kind: 'd1', name: 'tampered', providerId: 'tampered', createdByTransaction: true };
+
+    await expect(provision(options(provider, store, ledger.transactionId, { ledger }))).rejects.toMatchObject({ code: 'ledger_integrity_invalid' });
+    expect(provider.calls).toEqual([]);
+  });
+
+  it('fails closed when the runtime config path does not contain the rendered account-bound config', async () => {
+    const provider = new FakeProvider();
+    const store = memoryStore();
+    const resultOptions = options(provider, store, 'tx-config-mismatch-001', {
+      configPath: async ({ text }) => {
+        const root = await mkdtemp(join(tmpdir(), 'meridian-config-mismatch-'));
+        temporaryConfigRoots.push(root);
+        const path = join(root, 'wrangler.jsonc');
+        await writeFile(path, text.replace(/"account_id": "[^"]+"/, '"account_id": "b'.padEnd(33, '0') + '"'));
+        return path;
+      },
+    });
+
+    await expect(provision(resultOptions)).rejects.toMatchObject({ code: 'candidate_config_mismatch' });
+    expect(provider.calls).not.toContain('upload');
+  });
+
+  it('re-stages an ephemeral secret after a migration failure before upload', async () => {
+    const provider = new FakeProvider({ failAt: 'migration' });
+    const store = memoryStore();
+    await expect(provision(options(provider, store, 'tx-resume-migration-001'))).rejects.toBeTruthy();
+    provider.failAt = null;
+
+    const result = await provision(options(provider, store, 'tx-resume-migration-001'));
+    expect(result.ledger.state).toBe('validated');
+    expect(provider.calls.filter((call) => typeof call === 'object' && call.operation === 'stage-secret')).toHaveLength(2);
   });
 
   it('does not adopt or delete a resource after an interrupted unrecorded create', async () => {

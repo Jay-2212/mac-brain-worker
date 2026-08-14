@@ -103,6 +103,7 @@ export function createLedger({ transactionId, manifest, account, inventory, now 
 
 export function recordMutation(ledger, mutation, now = new Date()) {
   if (!mutation || typeof mutation !== 'object' || Array.isArray(mutation)) throw new Error('mutation must be an object');
+  assertIntegrity(ledger);
   assertNonsecret(mutation);
   const next = clone(ledger);
   next.mutations.push({ ...clone(mutation), recordedAt: nowIso(now) });
@@ -114,6 +115,7 @@ export function recordMutation(ledger, mutation, now = new Date()) {
 
 export function updateLedger(ledger, patch, now = new Date()) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('ledger patch must be an object');
+  assertIntegrity(ledger);
   const next = { ...clone(ledger), ...clone(patch), updatedAt: nowIso(now) };
   const signed = withIntegrity(next);
   assertNonsecret(signed);
