@@ -12,6 +12,8 @@ The historical Telegram implementation remains available under its existing sour
 
 Core is a self-contained module family under `src/core/`, with `src/core/worker.js` as the default Wrangler entrypoint. Authentication, privacy validation, contract errors, provider classification, storage/reconciliation, and HTTP routing have separate narrow responsibilities. The legacy `src/index.js` and `src/handlers.js` are not dependencies of this path.
 
+The executable source-of-truth map is `src/core/worker.js` for routes, `src/core/manifest.js` and `compatibility/meridian-core.json` for compatibility values, `src/core/schema.js` plus `schema.sql` and `migrations/0001_core_foundation.sql` plus `migrations/0002_core_indexes.sql` for schema state, and `wrangler.toml` plus `package.json` for the default deployment commands. Contract evidence is under `test/core/`; the read-only handoff validator is `scripts/core-contract-check.mjs`.
+
 Core owns embedding generation using `@cf/baai/bge-base-en-v1.5`. The indexer sends source metadata and chunk text, not absolute paths and not provider-specific vectors. Core therefore controls the model/vector-dimension contract and avoids a second embedding implementation in the Mac client.
 
 Replacement uses a staged generation model:
@@ -68,6 +70,7 @@ npm ci
 npm test
 npm run typecheck
 npm run dry-run
+node scripts/core-contract-check.mjs
 git diff --check
 ```
 
