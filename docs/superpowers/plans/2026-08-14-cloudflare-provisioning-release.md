@@ -25,7 +25,6 @@
 
 **Files:**
 - Create: `provisioning/contract.js`
-- Create: `provisioning/candidate.js`
 - Create: `test/provisioning-contract.test.js`
 
 **Interfaces:**
@@ -68,7 +67,6 @@
 
 **Files:**
 - Create: `provisioning/config.js`
-- Create: `provisioning/provider.js`
 - Create: `provisioning/wrangler-provider.js`
 - Create: `test/wrangler-provider.test.js`
 
@@ -136,4 +134,3 @@
 - [ ] **Step 4: Commit the reviewed result**, push `phase5b/cloudflare-provisioning-release`, open a draft PR to `main`, and wait for CI on the exact final head.
 - [ ] **Step 5: Record the exact B SHA, PR, CI, manual/provider gaps, and the current Phase-5A readiness state.**
 - [ ] **Step 6: Only after exact A readiness and independent Core inspection, create the Meridian Integration durable thread with the exact A/B SHAs and contracts; remain responsible for inspecting and correcting that child and for reporting the recursively required downstream state.**
-

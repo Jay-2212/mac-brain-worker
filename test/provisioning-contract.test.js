@@ -1,0 +1,124 @@
+import { describe, expect, it } from 'vitest';
+import {
+  canonicalJson,
+  createCandidate,
+  sha256Text,
+  validateReleaseManifest,
+  verifyCandidate,
+} from '../provisioning/contract.js';
+
+const DIGEST = `sha256:${'a'.repeat(64)}`;
+const ACCOUNT_ID = 'a'.repeat(32);
+
+function validManifest(overrides = {}) {
+  return {
+    kind: 'meridian-release-manifest',
+    manifestVersion: 1,
+    releaseVersion: '5.0.0-candidate.1',
+    apiVersion: 'core.v1',
+    schemaVersion: 'core.v1',
+    profile: {
+      name: 'core',
+      modules: ['core', 'semantic-search'],
+    },
+    workersAI: {
+      model: '@cf/baai/bge-base-en-v1.5',
+      vectorDimensions: 768,
+    },
+    compatibility: {
+      macOrchestrator: { min: '5.0.0', max: '5.x' },
+      migrations: { min: 0, max: 1 },
+    },
+    worker: {
+      namePrefix: 'meridian-core',
+      entrypoint: 'src/index.js',
+      compatibilityDate: '2026-08-01',
+      bindings: { d1: 'DB', vectorize: 'VECTOR_INDEX', ai: 'AI' },
+      credentialSecretName: 'MERIDIAN_CORE_TOKEN',
+    },
+    resources: {
+      d1: { namePrefix: 'meridian-d1' },
+      vectorize: { namePrefix: 'meridian-index', dimensions: 768, metric: 'cosine' },
+    },
+    migrations: { schemaPath: 'schema.sql', directory: 'migrations' },
+    artifact: { sourceDigest: DIGEST },
+    ...overrides,
+  };
+}
+
+describe('Phase 5B release contract', () => {
+  it('normalizes a complete Core-only release manifest', () => {
+    const manifest = validateReleaseManifest(validManifest());
+
+    expect(manifest.kind).toBe('meridian-release-manifest');
+    expect(manifest.profile.modules).toEqual(['core', 'semantic-search']);
+    expect(manifest.workersAI.vectorDimensions).toBe(768);
+  });
+
+  it('rejects missing release and compatibility fields', () => {
+    const manifest = validManifest();
+    delete manifest.apiVersion;
+
+    expect(() => validateReleaseManifest(manifest)).toThrow(/apiVersion/i);
+  });
+
+  it('rejects Telegram and Workflow coupling in modules or bindings', () => {
+    expect(() => validateReleaseManifest(validManifest({
+      profile: { name: 'core', modules: ['core', 'telegram'] },
+    }))).toThrow(/telegram/i);
+
+    expect(() => validateReleaseManifest(validManifest({
+      worker: {
+        ...validManifest().worker,
+        bindings: { d1: 'DB', vectorize: 'VECTOR_INDEX', ai: 'AI', workflow: 'BRAIN_WORKFLOW' },
+      },
+    }))).toThrow(/workflow/i);
+  });
+
+  it('rejects absolute paths and AI/Vectorize dimension drift', () => {
+    expect(() => validateReleaseManifest(validManifest({
+      worker: { ...validManifest().worker, entrypoint: '/Users/jay/src/index.js' },
+    }))).toThrow(/relative|absolute|path/i);
+
+    expect(() => validateReleaseManifest(validManifest({
+      resources: {
+        d1: { namePrefix: 'meridian-d1' },
+        vectorize: { namePrefix: 'meridian-index', dimensions: 384, metric: 'cosine' },
+      },
+    }))).toThrow(/dimension/i);
+  });
+
+  it('canonicalizes object key order and produces a SHA-256 digest', () => {
+    expect(canonicalJson({ b: 2, a: { d: 4, c: 3 } })).toBe(canonicalJson({ a: { c: 3, d: 4 }, b: 2 }));
+    expect(sha256Text('meridian')).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+
+  it('creates and verifies an immutable candidate with exact provider identifiers', () => {
+    const candidate = createCandidate({
+      manifest: validManifest(),
+      transactionId: 'tx-contract-001',
+      accountId: ACCOUNT_ID,
+      resources: {
+        worker: { name: 'meridian-core-tx-contract-001', providerId: 'worker-name' },
+        d1: { name: 'meridian-d1-tx-contract-001', providerId: 'd1-provider-id' },
+        vectorize: { name: 'meridian-index-tx-contract-001', providerId: 'meridian-index-tx-contract-001' },
+      },
+      configDigest: `sha256:${'b'.repeat(64)}`,
+    });
+
+    expect(verifyCandidate(candidate, {
+      accountId: ACCOUNT_ID,
+      sourceDigest: DIGEST,
+      configDigest: `sha256:${'b'.repeat(64)}`,
+    }).ok).toBe(true);
+
+    const tampered = structuredClone(candidate);
+    tampered.resources.d1.providerId = 'different-provider-id';
+    expect(() => verifyCandidate(tampered, {
+      accountId: ACCOUNT_ID,
+      sourceDigest: DIGEST,
+      configDigest: `sha256:${'b'.repeat(64)}`,
+    })).toThrow(/digest|provider/i);
+  });
+});
+

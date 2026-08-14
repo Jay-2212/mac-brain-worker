@@ -1,0 +1,273 @@
+import { createHash } from 'node:crypto';
+
+export const RELEASE_MANIFEST_KIND = 'meridian-release-manifest';
+export const CANDIDATE_KIND = 'meridian-candidate';
+export const CONTRACT_VERSION = 1;
+
+const FORBIDDEN_TERMS = ['telegram', 'workflow', 'brainqueryworkflow'];
+const NAME_PATTERN = /^[a-z][a-z0-9-]{0,62}$/;
+const SECRET_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,127}$/;
+const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+
+export class ContractError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ContractError';
+  }
+}
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function requiredRecord(parent, key) {
+  const value = parent?.[key];
+  if (!isRecord(value)) throw new ContractError(`${key} must be an object`);
+  return value;
+}
+
+function requiredString(parent, key) {
+  const value = parent?.[key];
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new ContractError(`${key} must be a non-empty string`);
+  }
+  return value;
+}
+
+function requiredInteger(parent, key, { min = 0 } = {}) {
+  const value = parent?.[key];
+  if (!Number.isInteger(value) || value < min) {
+    throw new ContractError(`${key} must be an integer >= ${min}`);
+  }
+  return value;
+}
+
+function assertDigest(value, field) {
+  if (typeof value !== 'string' || !DIGEST_PATTERN.test(value)) {
+    throw new ContractError(`${field} must be a sha256 digest`);
+  }
+}
+
+function assertRelativePath(value, field) {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.startsWith('/') ||
+    value.startsWith('~') ||
+    /^[A-Za-z]:[\\/]/.test(value) ||
+    value.startsWith('\\\\') ||
+    value.split('/').includes('..')
+  ) {
+    throw new ContractError(`${field} must be a relative path`);
+  }
+}
+
+function assertNamePrefix(value, field) {
+  if (typeof value !== 'string' || !NAME_PATTERN.test(value)) {
+    throw new ContractError(`${field} must be a lowercase Cloudflare name prefix`);
+  }
+}
+
+function assertNoForbiddenTerms(value, field = 'manifest') {
+  if (typeof value === 'string') {
+    const lower = value.toLowerCase();
+    const forbidden = FORBIDDEN_TERMS.find((term) => lower.includes(term));
+    if (forbidden) throw new ContractError(`${field} must not reference ${forbidden}`);
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => assertNoForbiddenTerms(item, `${field}[${index}]`));
+    return;
+  }
+  if (isRecord(value)) {
+    for (const [key, child] of Object.entries(value)) {
+      assertNoForbiddenTerms(key, `${field}.${key}`);
+      assertNoForbiddenTerms(child, `${field}.${key}`);
+    }
+  }
+}
+
+function assertNoAbsolutePaths(value, field = 'manifest') {
+  if (typeof value === 'string') {
+    if (value.startsWith('/') || value.startsWith('~') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')) {
+      throw new ContractError(`${field} must not contain an absolute path`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => assertNoAbsolutePaths(item, `${field}[${index}]`));
+    return;
+  }
+  if (isRecord(value)) {
+    for (const [key, child] of Object.entries(value)) {
+      assertNoAbsolutePaths(child, `${field}.${key}`);
+    }
+  }
+}
+
+function clone(value) {
+  try {
+    return structuredClone(value);
+  } catch (error) {
+    throw new ContractError(`manifest is not cloneable: ${error instanceof Error ? error.message : 'invalid value'}`);
+  }
+}
+
+export function validateReleaseManifest(input) {
+  if (!isRecord(input)) throw new ContractError('manifest must be an object');
+  const manifest = clone(input);
+
+  if (manifest.kind !== RELEASE_MANIFEST_KIND) throw new ContractError(`kind must be ${RELEASE_MANIFEST_KIND}`);
+  if (manifest.manifestVersion !== CONTRACT_VERSION) throw new ContractError(`manifestVersion must be ${CONTRACT_VERSION}`);
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(requiredString(manifest, 'releaseVersion'))) {
+    throw new ContractError('releaseVersion must be a semver-like version');
+  }
+  requiredString(manifest, 'apiVersion');
+  requiredString(manifest, 'schemaVersion');
+
+  const profile = requiredRecord(manifest, 'profile');
+  requiredString(profile, 'name');
+  if (!Array.isArray(profile.modules) || profile.modules.length === 0 || profile.modules.some((module) => typeof module !== 'string' || module.length === 0)) {
+    throw new ContractError('profile.modules must contain at least one module name');
+  }
+
+  const workersAI = requiredRecord(manifest, 'workersAI');
+  requiredString(workersAI, 'model');
+  requiredInteger(workersAI, 'vectorDimensions', { min: 1 });
+
+  const compatibility = requiredRecord(manifest, 'compatibility');
+  const macOrchestrator = requiredRecord(compatibility, 'macOrchestrator');
+  requiredString(macOrchestrator, 'min');
+  requiredString(macOrchestrator, 'max');
+  const migrations = requiredRecord(compatibility, 'migrations');
+  const migrationMin = requiredInteger(migrations, 'min');
+  const migrationMax = requiredInteger(migrations, 'max');
+  if (migrationMin > migrationMax) throw new ContractError('compatibility.migrations.min must not exceed max');
+
+  const worker = requiredRecord(manifest, 'worker');
+  assertNamePrefix(requiredString(worker, 'namePrefix'), 'worker.namePrefix');
+  assertRelativePath(requiredString(worker, 'entrypoint'), 'worker.entrypoint');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(requiredString(worker, 'compatibilityDate'))) {
+    throw new ContractError('worker.compatibilityDate must be YYYY-MM-DD');
+  }
+  const bindings = requiredRecord(worker, 'bindings');
+  for (const key of ['d1', 'vectorize', 'ai']) requiredString(bindings, key);
+  const forbiddenBinding = Object.keys(bindings).find((key) => FORBIDDEN_TERMS.some((term) => key.toLowerCase().includes(term)));
+  if (forbiddenBinding) throw new ContractError(`worker.bindings must not reference ${forbiddenBinding}`);
+  if (Object.keys(bindings).some((key) => !['d1', 'vectorize', 'ai'].includes(key))) {
+    throw new ContractError('worker.bindings may only contain d1, vectorize, and ai');
+  }
+  const credentialSecretName = requiredString(worker, 'credentialSecretName');
+  if (!SECRET_NAME_PATTERN.test(credentialSecretName)) throw new ContractError('worker.credentialSecretName must be an uppercase secret name');
+
+  const resources = requiredRecord(manifest, 'resources');
+  const d1 = requiredRecord(resources, 'd1');
+  assertNamePrefix(requiredString(d1, 'namePrefix'), 'resources.d1.namePrefix');
+  const vectorize = requiredRecord(resources, 'vectorize');
+  assertNamePrefix(requiredString(vectorize, 'namePrefix'), 'resources.vectorize.namePrefix');
+  const vectorDimensions = requiredInteger(vectorize, 'dimensions', { min: 1 });
+  if (vectorDimensions !== workersAI.vectorDimensions) {
+    throw new ContractError('resources.vectorize.dimensions must match workersAI.vectorDimensions');
+  }
+  const metric = requiredString(vectorize, 'metric');
+  if (!['cosine', 'euclidean', 'dot-product'].includes(metric)) {
+    throw new ContractError('resources.vectorize.metric must be cosine, euclidean, or dot-product');
+  }
+
+  const migrationPaths = requiredRecord(manifest, 'migrations');
+  assertRelativePath(requiredString(migrationPaths, 'schemaPath'), 'migrations.schemaPath');
+  assertRelativePath(requiredString(migrationPaths, 'directory'), 'migrations.directory');
+
+  const artifact = requiredRecord(manifest, 'artifact');
+  assertDigest(artifact.sourceDigest, 'artifact.sourceDigest');
+  if (artifact.configDigest !== undefined) assertDigest(artifact.configDigest, 'artifact.configDigest');
+
+  assertNoAbsolutePaths(manifest);
+  assertNoForbiddenTerms(manifest);
+  return manifest;
+}
+
+function sortForCanonicalJson(value) {
+  if (Array.isArray(value)) return value.map(sortForCanonicalJson);
+  if (isRecord(value)) {
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortForCanonicalJson(value[key])]));
+  }
+  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') {
+    throw new ContractError('canonical JSON cannot contain undefined or executable values');
+  }
+  return value;
+}
+
+export function canonicalJson(value) {
+  return JSON.stringify(sortForCanonicalJson(value));
+}
+
+export function sha256Text(value) {
+  if (typeof value !== 'string') throw new ContractError('sha256Text expects a string');
+  return `sha256:${createHash('sha256').update(value, 'utf8').digest('hex')}`;
+}
+
+function assertResource(resource, field) {
+  if (!isRecord(resource)) throw new ContractError(`${field} must be an object`);
+  requiredString(resource, 'name');
+  requiredString(resource, 'providerId');
+}
+
+function candidatePayload(candidate) {
+  return {
+    ...candidate,
+    artifact: { ...candidate.artifact, candidateDigest: null },
+  };
+}
+
+export function createCandidate({ manifest, transactionId, accountId, resources, configDigest }) {
+  const normalizedManifest = validateReleaseManifest(manifest);
+  if (typeof transactionId !== 'string' || transactionId.length === 0) throw new ContractError('transactionId is required');
+  if (typeof accountId !== 'string' || !/^[0-9a-f]{32}$/i.test(accountId)) throw new ContractError('accountId must be a 32-character provider account ID');
+  assertDigest(configDigest, 'configDigest');
+  if (!isRecord(resources)) throw new ContractError('resources must be an object');
+  for (const key of ['worker', 'd1', 'vectorize']) assertResource(resources[key], `resources.${key}`);
+
+  const candidate = {
+    kind: CANDIDATE_KIND,
+    candidateVersion: CONTRACT_VERSION,
+    transactionId,
+    accountId,
+    manifest: normalizedManifest,
+    resources: clone(resources),
+    artifact: {
+      sourceDigest: normalizedManifest.artifact.sourceDigest,
+      configDigest,
+      candidateDigest: null,
+    },
+  };
+  candidate.artifact.candidateDigest = sha256Text(canonicalJson(candidatePayload(candidate)));
+  return candidate;
+}
+
+export function verifyCandidate(candidate, expected = {}) {
+  if (!isRecord(candidate) || candidate.kind !== CANDIDATE_KIND || candidate.candidateVersion !== CONTRACT_VERSION) {
+    throw new ContractError('candidate kind or version is invalid');
+  }
+  validateReleaseManifest(candidate.manifest);
+  if (typeof candidate.accountId !== 'string' || !/^[0-9a-f]{32}$/i.test(candidate.accountId)) {
+    throw new ContractError('candidate account ID is invalid');
+  }
+  for (const key of ['worker', 'd1', 'vectorize']) assertResource(candidate.resources?.[key], `candidate.resources.${key}`);
+  assertDigest(candidate.artifact?.sourceDigest, 'candidate.artifact.sourceDigest');
+  assertDigest(candidate.artifact?.configDigest, 'candidate.artifact.configDigest');
+  assertDigest(candidate.artifact?.candidateDigest, 'candidate.artifact.candidateDigest');
+  if (expected.accountId && candidate.accountId !== expected.accountId) throw new ContractError('candidate account ID does not match expected account');
+  if (expected.sourceDigest && candidate.artifact.sourceDigest !== expected.sourceDigest) throw new ContractError('candidate source digest does not match expected digest');
+  if (expected.configDigest && candidate.artifact.configDigest !== expected.configDigest) throw new ContractError('candidate config digest does not match expected digest');
+  if (expected.resources) {
+    for (const key of ['worker', 'd1', 'vectorize']) {
+      if (expected.resources[key]?.providerId && candidate.resources[key].providerId !== expected.resources[key].providerId) {
+        throw new ContractError(`candidate ${key} provider ID does not match expected resource`);
+      }
+    }
+  }
+  const computed = sha256Text(canonicalJson(candidatePayload(candidate)));
+  if (computed !== candidate.artifact.candidateDigest) throw new ContractError('candidate digest does not verify');
+  return { ok: true, candidateDigest: computed };
+}
