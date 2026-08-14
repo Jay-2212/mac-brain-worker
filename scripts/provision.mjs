@@ -30,6 +30,7 @@ Options:
   --state <path>            Nonsecret transaction ledger path
   --profile <name>          Wrangler OAuth profile (default: meridian)
   --auth-directory <path>   Directory bound to the Wrangler OAuth profile for whoami
+  --account-id <id>         Expected 32-character provider account ID
   --allow-live-mutation    Required for provisioning and rollback
   --help                    Show this help
 
@@ -47,7 +48,7 @@ function parseArgs(argv) {
     else if (argument === '--artifact-digest') result.mode = 'artifact-digest';
     else if (argument === '--provision') result.mode = 'provision';
     else if (argument === '--allow-live-mutation') result.allowLiveMutation = true;
-    else if (argument === '--manifest' || argument === '--source-root' || argument === '--transaction' || argument === '--state' || argument === '--profile' || argument === '--auth-directory') {
+    else if (argument === '--manifest' || argument === '--source-root' || argument === '--transaction' || argument === '--state' || argument === '--profile' || argument === '--auth-directory' || argument === '--account-id') {
       const value = argv[index + 1];
       if (!value || value.startsWith('--')) throw new Error(`${argument} requires a value`);
       index += 1;
@@ -57,6 +58,7 @@ function parseArgs(argv) {
       if (argument === '--state') result.statePath = value;
       if (argument === '--profile') result.profile = value;
       if (argument === '--auth-directory') result.authDirectory = value;
+      if (argument === '--account-id') result.accountId = value;
     } else if (argument === '--rollback') {
       const value = argv[index + 1];
       if (!value || value.startsWith('--')) throw new Error('--rollback requires a ledger path');
@@ -80,13 +82,15 @@ async function readManifest(path) {
   return JSON.parse(await readFile(path, 'utf8'));
 }
 
-function makeProvider(profile, authDirectory, commandDirectory = process.cwd()) {
+function makeProvider(profile, authDirectory, expectedAccountId, commandDirectory = process.cwd()) {
   if (!authDirectory) throw new Error('--auth-directory is required so the selected OAuth profile is account-scoped');
+  if (!expectedAccountId || !/^[0-9a-f]{32}$/i.test(expectedAccountId)) throw new Error('--account-id is required so the selected Cloudflare account is explicit');
   const localBinary = join(process.cwd(), 'node_modules', '.bin', 'wrangler');
   if (!existsSync(localBinary)) throw new Error('repository-pinned Wrangler is missing; run npm ci before provisioning');
   return createWranglerProvider({
     profile,
     authDirectory,
+    expectedAccountId,
     runner: createProcessRunner({ binary: localBinary, cwd: commandDirectory }),
   });
 }
@@ -138,7 +142,7 @@ async function main(argv) {
     return;
   }
 
-  const provider = makeProvider(options.profile, options.authDirectory, sourceRoot || process.cwd());
+  const provider = makeProvider(options.profile, options.authDirectory, options.accountId, sourceRoot || process.cwd());
   if (options.mode === 'inspect') {
     const manifest = options.manifestPath ? await readManifest(options.manifestPath) : null;
     const capabilities = await provider.inspectCapabilities({ model: manifest?.workersAI?.model });
@@ -172,6 +176,7 @@ async function main(argv) {
       manifest,
       sourceRoot,
       transactionId: options.transactionId,
+      expectedAccountId: options.accountId,
       provider,
       ledgerStore: store,
       bootstrapConfigPath: async ({ text }) => writeEphemeralConfig(text),

@@ -147,8 +147,9 @@ export function createProcessRunner({ binary = 'wrangler', cwd = process.cwd(), 
   });
 }
 
-export function createWranglerProvider({ runner = createProcessRunner(), profile, authDirectory, defaultConfigPath } = {}) {
+export function createWranglerProvider({ runner = createProcessRunner(), profile, authDirectory, defaultConfigPath, expectedAccountId } = {}) {
   if (typeof runner !== 'function') throw new Error('provider runner is required');
+  if (expectedAccountId !== undefined && !/^[0-9a-f]{32}$/i.test(expectedAccountId)) throw new Error('expectedAccountId must be a 32-character provider account ID');
 
   async function invoke(operation, args, { input, capture = true, configPath = defaultConfigPath, useProfile = true, cwd } = {}) {
     const result = await runner(appendGlobals(args, { profile: useProfile ? profile : undefined, configPath, cwd }), { input, capture, secret: typeof input === 'string' });
@@ -160,12 +161,14 @@ export function createWranglerProvider({ runner = createProcessRunner(), profile
 
   return {
     async identify() {
+      if (!expectedAccountId) throw new ProviderCommandError('whoami account selection', 0);
       const authOutput = await invoke('auth list', ['auth', 'list'], { useProfile: false, cwd: authDirectory });
       assertAuthProfileBinding(authOutput, profile, authDirectory);
       const output = await invoke('whoami', ['whoami', '--json'], { useProfile: false, cwd: authDirectory });
       const identity = parseJson(output, 'whoami');
       const account = identity.accounts?.[0];
       if (!identity.loggedIn || !account?.id) throw new ProviderCommandError('whoami identity', 0);
+      if (expectedAccountId && account.id.toLowerCase() !== expectedAccountId.toLowerCase()) throw new ProviderCommandError('whoami account selection', 0);
       return {
         authType: identity.authType || 'unknown',
         profile: profile || 'default',

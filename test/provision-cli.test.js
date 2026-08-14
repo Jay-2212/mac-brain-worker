@@ -12,6 +12,7 @@ describe('Phase 5B provisioning CLI', () => {
     expect(stderr).toBe('');
     expect(stdout).toMatch(/--inspect/);
     expect(stdout).toMatch(/--allow-live-mutation/);
+    expect(stdout).toMatch(/--account-id/);
     expect(stdout).toMatch(/rollback/i);
     expect(stdout).not.toMatch(/token-value|Bearer /i);
   });

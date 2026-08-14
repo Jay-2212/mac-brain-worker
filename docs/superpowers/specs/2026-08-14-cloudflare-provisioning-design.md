@@ -6,7 +6,7 @@ Status: approved by the Phase 5B task specification; implementation is limited t
 
 ### Selected mechanism
 
-Use the repository-pinned Wrangler helper (`wrangler@4.120.0`) as a subprocess through the named `meridian` OAuth profile. The profile is selected outside the repository and remains Wrangler's concern; the provisioner never reads, writes, prints, or persists a Cloudflare API token. The profile's explicit account context and the generated candidate config's `account_id` are both checked before any mutation.
+Use the repository-pinned Wrangler helper (`wrangler@4.120.0`) as a subprocess through the named `meridian` OAuth profile. The profile is selected outside the repository and remains Wrangler's concern; the provisioner never reads, writes, prints, or persists a Cloudflare API token. The CLI requires an explicit expected account ID, the profile identity is checked against it, and the generated bootstrap/candidate configs carry that same `account_id` before any mutation.
 
 Wrangler is the smallest maintainable mechanism for this repository because it already owns the supported D1, Vectorize, Workers AI, secret, migration, and Workers version operations. The adapter is injected behind a narrow interface, so deterministic tests do not need Cloudflare access and a future provider implementation can be substituted without changing transaction semantics.
 

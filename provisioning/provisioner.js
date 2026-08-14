@@ -170,7 +170,7 @@ async function createResource({ kind, ledger, plan, inventory, provider, store, 
   return { ledger: next, resource: owned };
 }
 
-async function provisionInternalBody({ manifest, transactionId, provider, ledgerStore, configPath, bootstrapConfigPath, secretSink, validationRunner, clock, existingLedger, setSecretTransfer, sourceRoot }) {
+async function provisionInternalBody({ manifest, transactionId, expectedAccountId, provider, ledgerStore, configPath, bootstrapConfigPath, secretSink, validationRunner, clock, existingLedger, setSecretTransfer, sourceRoot }) {
   const normalizedManifest = validateReleaseManifest(manifest);
   if (typeof sourceRoot !== 'string' || sourceRoot.length === 0) throw new ProvisioningError('source_root_required', 'source-digest');
   let actualDigest;
@@ -192,6 +192,7 @@ async function provisionInternalBody({ manifest, transactionId, provider, ledger
   }
   const identity = await provider.identify();
   if (!identity || typeof identity.accountId !== 'string' || typeof identity.profile !== 'string') throw new ProvisioningError('provider_identity_invalid', 'identify');
+  if (expectedAccountId && identity.accountId.toLowerCase() !== expectedAccountId.toLowerCase()) throw new ProvisioningError('account_context_changed', 'identify');
   let ledger = existingLedger;
   if (ledger) {
     try {
@@ -428,6 +429,9 @@ async function provisionInternal(options) {
 export async function provision(options) {
   const transactionId = options?.transactionId;
   const existingLedger = options?.ledger || (options?.ledgerStore && typeof options.ledgerStore.load === 'function' && transactionId ? await options.ledgerStore.load(transactionId) : null);
+  if (existingLedger && transactionId && existingLedger.transactionId !== transactionId) {
+    throw new ProvisioningError('transaction_id_mismatch', 'resume');
+  }
   let trackedLedger = existingLedger;
   const trackedStore = options?.ledgerStore ? {
     async save(next) {
@@ -533,7 +537,9 @@ export async function rollback({ ledger, provider, ledgerStore, configPath, cloc
         configPath,
       });
       inventory = await provider.inventory({ workerName, configPath });
-      if (findNamed(inventory[kind], owned.name)) {
+      const sameName = findNamed(inventory[kind], owned.name);
+      const sameProviderId = (inventory[kind] || []).find((resource) => resource?.providerId === owned.providerId);
+      if (sameName || sameProviderId) {
         next = rollbackAction(next, { resource: kind, name: owned.name, providerId: owned.providerId, state: 'delete_unverified' }, clock);
         next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
         await save(ledgerStore, next);

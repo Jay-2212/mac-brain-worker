@@ -20,7 +20,7 @@ From the Meridian checkout:
 
 ```sh
 npm ci
-npm run provision -- --inspect --profile meridian --auth-directory /Users/jay/Documents/meridian
+npm run provision -- --inspect --profile meridian --auth-directory /Users/jay/Documents/meridian --account-id ACCOUNT_ID_32_HEX
 ```
 
 Inspection checks the authenticated account context, Workers permission evidence, D1 and Vectorize list access, and the Workers AI model catalog. It inventories names and nonsecret provider identifiers. Account-specific quota and billing state remain explicit provider evidence; the tool does not infer them from a successful dry run.
@@ -82,6 +82,7 @@ npm run provision -- \
   --transaction tx-2026-08-14-candidate-001 \
   --profile meridian \
   --auth-directory /Users/jay/Documents/meridian \
+  --account-id ACCOUNT_ID_32_HEX \
   --allow-live-mutation
 ```
 
@@ -108,6 +109,7 @@ npm run provision -- \
   --rollback ~/.config/meridian/provisioning/tx-2026-08-14-candidate-001.json \
   --profile meridian \
   --auth-directory /Users/jay/Documents/meridian \
+  --account-id ACCOUNT_ID_32_HEX \
   --allow-live-mutation
 ```
 
