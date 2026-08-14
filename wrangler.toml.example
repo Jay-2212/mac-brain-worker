@@ -3,11 +3,12 @@
 # This is the default Core deployment boundary. It has no Telegram bot,
 # Workflow, or personal-account binding. Replace the generic resource names
 # below with D1 and Vectorize resources created in your own Cloudflare account.
-# A D1 database_id is optional in this template; Wrangler can resolve the
-# database by name during an account-backed deploy.
+# Replace both database_name and database_id below before a real deploy;
+# the ID placeholder is required by Wrangler for account-backed deployment.
 #
 # Setup order:
-#   1. Create a D1 database named meridian-core-db (or choose another name).
+#   1. Create a D1 database, then replace both database_name and
+#      database_id with that database's name and ID.
 #   2. Create a Vectorize index with 768 dimensions and cosine metric.
 #   3. Apply schema.sql and the ordered migrations to the D1 database.
 #   4. Set the Core bearer secret:

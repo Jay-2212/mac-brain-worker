@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const D1_PLACEHOLDER = 'REPLACE_WITH_YOUR_D1_DATABASE_ID';
+const HISTORICAL_RESOURCE_NAME = ['mac', 'brain'].join('-');
 const read = (file) => readFileSync(resolve(ROOT, file), 'utf8');
 const config = () => read('wrangler.toml');
 const exampleConfig = () => read('wrangler.toml.example');
@@ -39,9 +41,10 @@ describe('Core deployment boundary', () => {
     expect(text).toContain('binding = "VECTOR_INDEX"');
     expect(text).toContain('binding = "AI"');
     expect(text).toContain('MERIDIAN_CORE_TOKEN');
+    expect(text).toContain(`database_id = "${D1_PLACEHOLDER}"`);
     expect(text).not.toMatch(/\[\[workflows\]\]|BRAIN_WORKFLOW|TELEGRAM_[A-Z_]+|AUTHORIZED_USER_ID/);
-    expect(text).not.toMatch(/database_id\s*=/);
     expect(text).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+    expect(text).not.toContain(HISTORICAL_RESOURCE_NAME);
   });
 
   it('keeps the self-hosting example generic and Core-only', () => {
@@ -49,8 +52,10 @@ describe('Core deployment boundary', () => {
     expect(text).toContain('main = "src/core/worker.js"');
     expect(text).toContain('name = "meridian-core"');
     expect(text).toContain('MERIDIAN_CORE_TOKEN');
+    expect(text).toContain(`database_id = "${D1_PLACEHOLDER}"`);
     expect(text).not.toMatch(/\[\[workflows\]\]|BRAIN_WORKFLOW|TELEGRAM_[A-Z_]+|AUTHORIZED_USER_ID/);
     expect(text).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+    expect(text).not.toContain(HISTORICAL_RESOURCE_NAME);
   });
 
   it('uses only the Core local secret placeholder', () => {

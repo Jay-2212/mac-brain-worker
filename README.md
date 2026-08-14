@@ -67,14 +67,15 @@ delete is safe to retry.
 
 Wrangler’s default configuration is [`wrangler.toml`](wrangler.toml). The
 generic template is [`wrangler.toml.example`](wrangler.toml.example). Create
-resources in your own Cloudflare account and replace the generic D1 database
-and Vectorize index names before a real deploy. The D1 database must use the
-Core schema and the Vectorize index must be 768-dimensional with cosine
-metric.
+resources in your own Cloudflare account and replace both the generic D1
+`database_name` and `database_id`, as well as the Vectorize index name, before
+a real deploy. The D1 database must use the Core schema and the Vectorize
+index must be 768-dimensional with cosine metric.
 
 ```bash
 npm ci
 npx wrangler d1 create meridian-core-db
+# Copy the returned D1 name and database_id into wrangler.toml.
 npx wrangler vectorize create meridian-core-index --dimensions=768 --metric=cosine
 npx wrangler d1 execute meridian-core-db --remote --file=./schema.sql
 npx wrangler secret put MERIDIAN_CORE_TOKEN

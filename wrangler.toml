@@ -1,6 +1,7 @@
 # Default public deployment: optional Meridian Semantic Search Core.
-# Resource names are generic and intentionally contain no account-specific IDs.
-# Replace them with resources in the deploying account before a real deploy.
+# Resource names and the D1 ID below are generic placeholders with no account-
+# specific data. Replace both database_name and database_id with resources in
+# the deploying account before a real deploy.
 
 name = "meridian-core"
 main = "src/core/worker.js"
@@ -16,6 +17,7 @@ binding = "AI"
 [[d1_databases]]
 binding = "DB"
 database_name = "meridian-core-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
 [[vectorize]]
 binding = "VECTOR_INDEX"
