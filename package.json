@@ -14,7 +14,8 @@
     "typecheck": "node --check src/core/*.js && node --check src/index.js && node --check src/handlers.js && node --check scripts/*.mjs",
     "dry-run": "wrangler deploy --dry-run --outdir=dist",
     "dev": "wrangler dev",
-    "smoke:live": "node scripts/live-smoke.mjs"
+    "smoke:live": "node scripts/live-smoke.mjs",
+    "provision": "node scripts/provision.mjs"
   },
   "devDependencies": {
     "vitest": "4.1.10",
