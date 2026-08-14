@@ -1,0 +1,118 @@
+# Phase 5B Provisioning Runbook
+
+This runbook describes the independent Cloudflare provisioning machinery. It is a staging/candidate workflow, not a production release procedure.
+
+## Scope and safety
+
+The provisioner consumes a `meridian-release-manifest` and creates transaction-specific D1, Vectorize, and Worker candidate resources. It does not edit `wrangler.toml`, inspect Core internals, provision Telegram, or provision Workflow resources. The release manifest must provide the actual Phase-5A Core secret name, entrypoint, schema, migrations, API/schema versions, compatibility range, model, and source digest.
+
+The default CLI operation is read-only inspection. Provisioning and rollback require `--allow-live-mutation` on the same invocation. No live mutation was performed while building this branch.
+
+## Authentication
+
+Use a named Wrangler OAuth profile bound to the Meridian project directory. The profile and the explicit `account_id` in the generated candidate config are the account boundary. Do not place `CLOUDFLARE_API_TOKEN`, API keys, or Core bearer values in this repository, a manifest, a ledger, a command argument, or a support artifact.
+
+The repository pins Wrangler to `4.120.0`. Run commands through the project installation after `npm ci`; do not silently switch to a global or latest binary.
+
+## Read-only inspection
+
+From the Meridian checkout:
+
+```sh
+npm ci
+npm run provision -- --inspect --profile meridian
+```
+
+Inspection checks the authenticated account context, Workers permission evidence, D1 and Vectorize list access, and the Workers AI model catalog. It inventories names and nonsecret provider identifiers. Account-specific quota and billing state remain explicit provider evidence; the tool does not infer them from a successful dry run.
+
+The existing historical resources `mac-brain-db` and `mac-brain-index` are pre-existing resources. They are not Phase-5 transaction resources and must never be selected for rollback.
+
+## Manifest contract
+
+The minimum shape is:
+
+```json
+{
+  "kind": "meridian-release-manifest",
+  "manifestVersion": 1,
+  "releaseVersion": "5.0.0-candidate.1",
+  "apiVersion": "core.v1",
+  "schemaVersion": "core.v1",
+  "profile": { "name": "core", "modules": ["core", "semantic-search"] },
+  "workersAI": { "model": "@cf/baai/bge-base-en-v1.5", "vectorDimensions": 768 },
+  "compatibility": {
+    "macOrchestrator": { "min": "5.0.0", "max": "5.x" },
+    "migrations": { "min": 0, "max": 1 }
+  },
+  "worker": {
+    "namePrefix": "meridian-core",
+    "entrypoint": "src/index.js",
+    "compatibilityDate": "2026-08-01",
+    "bindings": { "d1": "DB", "vectorize": "VECTOR_INDEX", "ai": "AI" },
+    "credentialSecretName": "MERIDIAN_CORE_TOKEN"
+  },
+  "resources": {
+    "d1": { "namePrefix": "meridian-d1" },
+    "vectorize": { "namePrefix": "meridian-index", "dimensions": 768, "metric": "cosine" }
+  },
+  "migrations": { "schemaPath": "schema.sql", "directory": "migrations" },
+  "artifact": { "sourceDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+}
+```
+
+The digest in a real candidate must be computed from the exact source/artifact input. The sample is shape-only. Manifest validation rejects absolute paths, Telegram/Workflow references, unknown Core bindings, illegal names, and model/vector dimension drift.
+
+## Candidate provisioning
+
+Provisioning requires a stable transaction ID. Reuse the same ID to resume a recorded partial transaction; changing it intentionally creates a new ownership namespace.
+
+```sh
+npm run provision -- \
+  --provision \
+  --manifest path/to/core-release-manifest.json \
+  --transaction tx-2026-08-14-candidate-001 \
+  --profile meridian \
+  --allow-live-mutation
+```
+
+The CLI creates an ephemeral private Wrangler config after the D1 and Vectorize provider IDs are known, then removes it in a `finally` block. The ledger is written outside the repository by default at `~/.config/meridian/provisioning/<transaction>.json`; use `--state` to choose another nonsecret path.
+
+The transaction order is:
+
+1. identify the account and inspect product capabilities;
+2. snapshot current relevant resources;
+3. create uniquely named D1 and Vectorize resources with durable create intents/results;
+4. materialize and digest the Core-only candidate config;
+5. deliver the generated Core bearer once to the Wrangler stdin secret sink;
+6. apply schema and ordered migrations;
+7. upload a Worker version, then deploy that exact version at 100%;
+8. inspect the deployed version and run an injected validation suite when supplied;
+9. persist only nonsecret candidate, deployment, validation, and ownership state.
+
+The independent branch can reach `candidate_deployed`/`pending_acceptance` without a Core-specific validation runner. It must not call that state production-ready. The integration/acceptance chain supplies auth-negative, synthetic ingest/search/delete, health, diagnostics, and semantic-query checks against the actual Phase-5A contract.
+
+## Rollback
+
+```sh
+npm run provision -- \
+  --rollback ~/.config/meridian/provisioning/tx-2026-08-14-candidate-001.json \
+  --profile meridian \
+  --allow-live-mutation
+```
+
+Rollback re-inventories resources, compares exact recorded provider IDs and immutable attributes, and deletes only D1/Vectorize resources recorded as `createdByTransaction: true`. It preserves pre-existing and uncertain resources. Re-running rollback is idempotent. A Worker candidate is recorded as preserved because deleting a Worker/version is a separate destructive operator decision.
+
+If ownership verification fails, rollback records `blocked` and performs no deletion for that resource. Do not resolve an ownership mismatch by deleting by name.
+
+## Local verification
+
+```sh
+npm test
+npm run typecheck
+node --check scripts/provision.mjs
+npm run provision -- --help
+npm run dry-run
+```
+
+`npm run dry-run` validates the current checked-in Worker configuration only. It is not live deployment, migration, semantic search, auth-negative, or account-quota evidence.
+
