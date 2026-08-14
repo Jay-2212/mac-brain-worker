@@ -11,6 +11,7 @@ import {
 
 const VECTOR_STATES = new Set(['pending', 'ready', 'failed']);
 const VECTOR_ERROR_CODES = new Set(['PROVIDER_ERROR', 'VECTORIZE_ERROR', 'TIMEOUT', 'UNKNOWN_ERROR']);
+const MAX_METADATA_LENGTH = 256;
 
 function invalid(message, code = 'VALIDATION_ERROR', status = 400) {
   throw new CoreError(code, message, status);
@@ -40,13 +41,31 @@ function validateVectorError(value) {
   return value;
 }
 
+function validatePathFreeMetadata(value, label) {
+  if (value === undefined || value === null) return null;
+  if (
+    typeof value !== 'string'
+    || value.length === 0
+    || value.length > MAX_METADATA_LENGTH
+    || value !== value.trim()
+    || /[\u0000-\u001F\u007F]/.test(value)
+    || value.includes('/')
+    || value.includes('\\')
+    || /^[A-Za-z]:/.test(value)
+    || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(value)
+  ) {
+    invalid(`Invalid ${label}.`);
+  }
+  return value;
+}
+
 export function validateBeginInput(input) {
   const value = objectInput(input, 'begin input');
   const identity = validateSourceIdentity(value);
   return {
     ...identity,
-    modifiedAt: value.modifiedAt ?? value.modified_at ?? null,
-    contentHash: value.contentHash ?? value.content_hash ?? null,
+    modifiedAt: validatePathFreeMetadata(value.modifiedAt ?? value.modified_at, 'modified_at'),
+    contentHash: validatePathFreeMetadata(value.contentHash ?? value.content_hash, 'content_hash'),
     generation: validateGeneration(value.generation),
     expectedChunks: validateExpectedChunks(value.expectedChunks ?? value.expected_chunks),
   };

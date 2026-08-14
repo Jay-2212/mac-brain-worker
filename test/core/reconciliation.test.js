@@ -51,6 +51,48 @@ describe('Core reconciliation validation', () => {
     expect(() => validateIngestInput({ source_id: '/Users/jay/private', generation: 'generation-a', chunks: [] })).toThrow(/source/i);
   });
 
+  it('accepts bounded path-free modified timestamps and content hashes', () => {
+    expect(validateBeginInput({
+      ...beginInput('generation-a'),
+      modified_at: '2026-08-14T00:00:00.000Z',
+      content_hash: 'content-hash-1',
+    })).toMatchObject({
+      modifiedAt: '2026-08-14T00:00:00.000Z',
+      contentHash: 'content-hash-1',
+    });
+  });
+
+  it.each([
+    '/Users/jay/private.md',
+    '/tmp/private.md',
+    'file:///Users/jay/private.md',
+    'file://localhost/Users/jay/private.md',
+    'file:/Users/jay/private.md',
+    'file:Users/jay/private.md',
+    'C:\\Users\\jay\\private.md',
+    'notes\\private.md',
+    '../private.md',
+    'notes/../private.md',
+    'https:relative/private.md',
+    'custom-scheme:relative/private.md',
+    'notes//private.md',
+    'notes/\u0000private.md',
+    '~/private.md',
+  ])('rejects path-like metadata value %s for modified_at and content_hash', (unsafeValue) => {
+    expect(() => validateBeginInput({ ...beginInput('generation-a'), modified_at: unsafeValue })).toThrow(/modified_at/i);
+    expect(() => validateBeginInput({ ...beginInput('generation-a'), content_hash: unsafeValue })).toThrow(/content_hash/i);
+  });
+
+  it('rejects overlong metadata before storage is touched', async () => {
+    const { env, state } = createCoreMockEnv();
+    const store = createCoreStore(env);
+    const tooLong = 'a'.repeat(257);
+
+    await expect(store.beginVersion({ ...beginInput('generation-a'), modified_at: tooLong })).rejects.toThrow(/modified_at/i);
+    await expect(store.beginVersion({ ...beginInput('generation-a'), content_hash: tooLong })).rejects.toThrow(/content_hash/i);
+    expect(state.calls).toEqual([]);
+  });
+
   it('requires contiguous ordinals and ready vector state for completion', () => {
     expect(assertCompleteGeneration({ expected_chunks: 2, chunks: [
       { ordinal: 0, vector_state: 'ready' },
