@@ -218,6 +218,7 @@ describe('Wrangler provider adapter', () => {
 
     expect(provider.deleteD1ByProviderId).toBeUndefined();
     expect(provider.deleteVectorizeByProviderId).toBeUndefined();
+    expect(provider.reserveWorker).toBeUndefined();
   });
 
   it('rejects a Vectorize create response whose immutable attributes drift', async () => {

@@ -129,10 +129,13 @@ describe('Phase 5B release contract', () => {
 
     expect(verifyCandidate(candidate, {
       accountId: ACCOUNT_ID,
+      transactionId: 'tx-contract-001',
       sourceDigest: DIGEST,
       configDigest: `sha256:${'b'.repeat(64)}`,
       resources: candidate.resources,
     }).ok).toBe(true);
+
+    expect(() => verifyCandidate(candidate, { transactionId: 'tx-other-001' })).toThrow(/transaction/i);
 
     const changedResources = structuredClone(candidate.resources);
     changedResources.vectorize.metric = 'euclidean';

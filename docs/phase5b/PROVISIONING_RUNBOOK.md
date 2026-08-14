@@ -86,19 +86,20 @@ npm run provision -- \
   --allow-live-mutation
 ```
 
-The CLI creates an ephemeral account-pinned bootstrap Wrangler config under the source root before capability reads, inventory, or D1/Vectorize creation, then creates a second resource-bound config after the provider IDs are known; both are removed in a `finally` block. Relative Worker and migration paths therefore resolve against the selected artifact. It also creates a private mode-0600 secrets file for the immutable upload and removes it after the transaction. The ledger is written outside the repository by default at `~/.config/meridian/provisioning/<transaction>.json`; use `--state` to choose another nonsecret path.
+The CLI creates an ephemeral account-pinned bootstrap Wrangler config under the source root before capability reads, inventory, or D1/Vectorize creation, then creates a second resource-bound config after the provider IDs are known; both are removed in a `finally` block. Relative Worker and migration paths therefore resolve against the selected artifact. It also creates a private mode-0600 secrets file for the immutable upload and removes it after the transaction. The ledger is written outside the repository by default at `~/.config/meridian/provisioning/<transaction>.json`; use `--state` to choose another nonsecret path. The pinned Wrangler adapter does not provide an atomic Worker reservation, so the live `--provision` path stops with `worker_reservation_unsupported` before creating D1 or Vectorize; a provider/API adapter implementing the reservation hook is required for controlled live staging.
 
 The transaction order is:
 
 1. identify the account and write an ephemeral account-pinned bootstrap config;
 2. inspect product capabilities and snapshot current relevant resources through that config;
-3. create uniquely named D1 and Vectorize resources with durable create intents/results through that config;
-4. materialize, read back, and digest the Core-only candidate config with the exact provider IDs;
-5. deliver the generated Core bearer once to the private ephemeral secrets-file sink;
-6. apply schema and ordered migrations;
-7. upload a Worker version with `--secrets-file`, then deploy that exact UUID-form version at 100%;
-8. inspect the deployed version and require the exact version ID plus Worker name, then run an injected validation suite when supplied;
-9. persist only nonsecret candidate, deployment, validation, and ownership state.
+3. atomically reserve the unique Worker name, or fail closed before any resource mutation;
+4. create uniquely named D1 and Vectorize resources with durable create intents/results through that config;
+5. materialize, read back, and digest the Core-only candidate config with the exact provider IDs;
+6. deliver the generated Core bearer once to the private ephemeral secrets-file sink;
+7. apply schema and ordered migrations;
+8. upload a Worker version with `--secrets-file`, then deploy that exact UUID-form version at 100%;
+9. inspect the deployed version and require the exact version ID plus Worker name, then run an injected validation suite when supplied;
+10. persist only nonsecret candidate, deployment, validation, and ownership state.
 
 The independent branch can reach `candidate_deployed`/`pending_acceptance` without a Core-specific validation runner. It must not call that state production-ready. A failed pre-upload migration is retryable only when the injected provider explicitly exposes durable retry-safety evidence; an `in_progress` migration otherwise blocks automatic retry. An upload-started or uncertain secret state also blocks automatic retry. The integration/acceptance chain supplies auth-negative, synthetic ingest/search/delete, health, diagnostics, and semantic-query checks against the actual Phase-5A contract.
 

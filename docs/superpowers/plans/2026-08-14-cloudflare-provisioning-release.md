@@ -77,6 +77,7 @@
 - `renderCandidateConfig({ manifest, accountId, resources }) -> { text, digest }` (the ephemeral config is written as a child of the selected source root)
 - `createWranglerProvider({ binary, cwd, profile, runner, expectedAccountId }) -> provider`
 - `provider.identify()`, `provider.inspectCapabilities()`, `provider.inventory(names)`
+- `provider.reserveWorker({ workerName, transactionId, configPath })` (must be an atomic create/reservation; current Wrangler adapter intentionally omits it)
 - `provider.createD1(name, binding)`, `provider.createVectorize(name, dimensions, metric)`
 - `secretSink({ name, value }) -> { secretFilePath, cleanup }` (the value is transferred once and never persisted)
 - `provider.applyMigrations({ dbName, schemaPath, migrationsDir, configPath })`

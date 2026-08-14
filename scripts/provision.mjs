@@ -124,6 +124,12 @@ function summary(ledger) {
   };
 }
 
+function safeCliErrorCode(error) {
+  if (error?.name === 'ContractError' || error instanceof SyntaxError) return 'invalid_manifest';
+  if (typeof error?.code === 'string' && /^[A-Za-z0-9_.-]+$/.test(error.code)) return error.code;
+  return 'provisioning_failed';
+}
+
 async function main(argv) {
   const options = parseArgs(argv);
   if (options.help) {
@@ -132,7 +138,9 @@ async function main(argv) {
   }
   if (!options.mode) throw new Error('choose --inspect, --provision, or --rollback');
   if ((options.mode === 'provision' || options.mode === 'rollback') && !options.allowLiveMutation) {
-    throw new Error('--allow-live-mutation is required for provisioning and rollback');
+    const error = new Error('mutation authority required');
+    error.code = 'mutation_authority_required';
+    throw error;
   }
 
   const sourceRoot = options.sourceRoot ? resolve(options.sourceRoot) : undefined;
@@ -192,6 +200,6 @@ async function main(argv) {
 try {
   await main(process.argv.slice(2));
 } catch (error) {
-  process.stderr.write(`${error instanceof Error ? error.message : 'provisioning failed'}\n`);
+  process.stderr.write(`${safeCliErrorCode(error)}\n`);
   process.exitCode = 1;
 }
