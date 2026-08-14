@@ -58,9 +58,15 @@ function parseJson(text, operation) {
   }
 }
 
+const WORKER_VERSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isWorkerVersionId(value) {
+  return typeof value === 'string' && WORKER_VERSION_ID_PATTERN.test(value);
+}
+
 function parseVersionId(text) {
-  const match = String(text || '').match(/Version ID:\s*([0-9a-f-]{8,})/i);
-  if (!match) throw new ProviderCommandError('versions upload response parsing', 0);
+  const match = String(text || '').match(/^\s*(?:Worker )?Version ID:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*$/im);
+  if (!match || !isWorkerVersionId(match[1])) throw new ProviderCommandError('versions upload response parsing', 0);
   return match[1];
 }
 
@@ -69,6 +75,14 @@ function jsonVersionId(value) {
   if (typeof value.id === 'string') return value.id;
   if (typeof value.version_id === 'string') return value.version_id;
   if (value.result) return jsonVersionId(value.result);
+  return null;
+}
+
+function jsonVersionName(value) {
+  if (!value || typeof value !== 'object') return null;
+  if (typeof value.name === 'string') return value.name;
+  if (typeof value.script_name === 'string') return value.script_name;
+  if (value.result) return jsonVersionName(value.result);
   return null;
 }
 
@@ -161,7 +175,7 @@ export function createWranglerProvider({ runner = createProcessRunner(), profile
       };
     },
 
-    async inspectCapabilities({ model } = {}) {
+    async inspectCapabilities({ model, configPath } = {}) {
       const identity = await this.identify();
       const capabilities = {
         account: { profile: identity.profile, accountId: identity.accountId, authType: identity.authType },
@@ -171,19 +185,19 @@ export function createWranglerProvider({ runner = createProcessRunner(), profile
         workersAI: { available: false, modelAvailable: false },
       };
       try {
-        await invoke('d1 list', ['d1', 'list']);
+        await invoke('d1 list', ['d1', 'list'], { configPath });
         capabilities.d1.available = true;
       } catch (error) {
         capabilities.d1.error = error instanceof ProviderCommandError ? error.code : 'provider_error';
       }
       try {
-        await invoke('vectorize list', ['vectorize', 'list']);
+        await invoke('vectorize list', ['vectorize', 'list'], { configPath });
         capabilities.vectorize.available = true;
       } catch (error) {
         capabilities.vectorize.error = error instanceof ProviderCommandError ? error.code : 'provider_error';
       }
       try {
-        const output = await invoke('ai models list', ['ai', 'models', 'list']);
+        const output = await invoke('ai models list', ['ai', 'models', 'list'], { configPath });
         capabilities.workersAI.available = true;
         capabilities.workersAI.modelAvailable = !model || output.includes(model);
       } catch (error) {
@@ -240,15 +254,18 @@ export function createWranglerProvider({ runner = createProcessRunner(), profile
     },
 
     async deployCandidate({ workerName, versionId, message, configPath } = {}) {
+      if (!isWorkerVersionId(versionId)) throw new ProviderCommandError('versions deploy identity', 0);
       await invoke('versions deploy', ['versions', 'deploy', `${versionId}@100%`, '--name', workerName, '--yes', '--message', message], { configPath });
       return { workerName, versionId, state: 'deployed' };
     },
 
     async inspectCandidate({ workerName, versionId, configPath } = {}) {
+      if (!isWorkerVersionId(versionId)) throw new ProviderCommandError('versions view identity', 0);
       const output = await invoke('versions view', ['versions', 'view', versionId, '--name', workerName, '--json'], { configPath });
       const parsed = parseJson(output, 'versions view');
       const returnedId = jsonVersionId(parsed);
-      if (returnedId !== versionId) throw new ProviderCommandError('versions view identity', 0);
+      const returnedName = jsonVersionName(parsed);
+      if (returnedId !== versionId || (returnedName !== null && returnedName !== workerName)) throw new ProviderCommandError('versions view identity', 0);
       return { workerName, versionId: returnedId, state: 'observed' };
     },
 

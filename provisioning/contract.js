@@ -290,8 +290,18 @@ export function verifyCandidate(candidate, expected = {}) {
   if (expected.configDigest && candidate.artifact.configDigest !== expected.configDigest) throw new ContractError('candidate config digest does not match expected digest');
   if (expected.resources) {
     for (const key of ['worker', 'd1', 'vectorize']) {
-      if (expected.resources[key]?.providerId && candidate.resources[key].providerId !== expected.resources[key].providerId) {
+      const expectedResource = expected.resources[key];
+      const candidateResource = candidate.resources[key];
+      if (expectedResource?.name && candidateResource.name !== expectedResource.name) {
+        throw new ContractError(`candidate ${key} name does not match expected resource`);
+      }
+      if (expectedResource?.providerId && candidateResource.providerId !== expectedResource.providerId) {
         throw new ContractError(`candidate ${key} provider ID does not match expected resource`);
+      }
+      for (const attribute of ['dimensions', 'metric']) {
+        if (expectedResource?.[attribute] !== undefined && candidateResource[attribute] !== expectedResource[attribute]) {
+          throw new ContractError(`candidate ${key} ${attribute} does not match expected resource`);
+        }
       }
     }
   }

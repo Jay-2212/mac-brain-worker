@@ -122,7 +122,7 @@ describe('Phase 5B release contract', () => {
       resources: {
         worker: { name: 'meridian-core-tx-contract-001', providerId: 'worker-name' },
         d1: { name: 'meridian-d1-tx-contract-001', providerId: 'd1-provider-id' },
-        vectorize: { name: 'meridian-index-tx-contract-001', providerId: 'meridian-index-tx-contract-001' },
+        vectorize: { name: 'meridian-index-tx-contract-001', providerId: 'meridian-index-tx-contract-001', dimensions: 768, metric: 'cosine' },
       },
       configDigest: `sha256:${'b'.repeat(64)}`,
     });
@@ -131,7 +131,12 @@ describe('Phase 5B release contract', () => {
       accountId: ACCOUNT_ID,
       sourceDigest: DIGEST,
       configDigest: `sha256:${'b'.repeat(64)}`,
+      resources: candidate.resources,
     }).ok).toBe(true);
+
+    const changedResources = structuredClone(candidate.resources);
+    changedResources.vectorize.metric = 'euclidean';
+    expect(() => verifyCandidate(candidate, { resources: changedResources })).toThrow(/metric/i);
 
     const tampered = structuredClone(candidate);
     tampered.resources.d1.providerId = 'different-provider-id';

@@ -44,10 +44,13 @@ function clone(value) {
 }
 
 class FakeProvider {
-  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true } = {}) {
+  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true, migrationRetrySafe = false, deleteNoOp = false } = {}) {
     this.failAt = failAt;
     this.vectorizeAttributesDrift = vectorizeAttributesDrift;
+    this.migrationRetrySafe = migrationRetrySafe;
+    this.deleteNoOp = deleteNoOp;
     this.calls = [];
+    this.configPaths = [];
     this.resources = {
       worker: preExisting.worker || null,
       d1: clone(preExisting.d1 || []),
@@ -72,8 +75,9 @@ class FakeProvider {
     return ACCOUNT;
   }
 
-  async inspectCapabilities() {
+  async inspectCapabilities({ configPath } = {}) {
     this.calls.push('capabilities');
+    this.configPaths.push({ operation: 'capabilities', configPath });
     return {
       workers: { available: true },
       d1: { available: true },
@@ -82,8 +86,9 @@ class FakeProvider {
     };
   }
 
-  async inventory({ workerName } = {}) {
+  async inventory({ workerName, configPath } = {}) {
     this.calls.push('inventory');
+    this.configPaths.push({ operation: 'inventory', configPath });
     return {
       worker: this.resources.worker?.name === workerName ? clone(this.resources.worker) : null,
       d1: clone(this.resources.d1),
@@ -91,16 +96,18 @@ class FakeProvider {
     };
   }
 
-  async createD1({ name }) {
+  async createD1({ name, configPath }) {
     this.calls.push('create-d1');
+    this.configPaths.push({ operation: 'create-d1', configPath });
     this.maybeFail('d1');
     const resource = { kind: 'd1', name, providerId: `d1-${name}` };
     this.resources.d1.push(resource);
     return resource;
   }
 
-  async createVectorize({ name, dimensions, metric }) {
+  async createVectorize({ name, dimensions, metric, configPath }) {
     this.calls.push('create-vectorize');
+    this.configPaths.push({ operation: 'create-vectorize', configPath });
     this.maybeFail('vectorize');
     const resource = { kind: 'vectorize', name, providerId: name, dimensions: this.vectorizeAttributesDrift ? dimensions / 2 : dimensions, metric };
     this.resources.vectorize.push(resource);
@@ -113,27 +120,31 @@ class FakeProvider {
     return { secretFilePath: 'ephemeral-secret-file.json' };
   }
 
-  async applyMigrations() {
+  async applyMigrations({ configPath } = {}) {
     this.calls.push('migrations');
+    this.configPaths.push({ operation: 'migrations', configPath });
     this.maybeFail('migration');
     return { state: 'applied', applied: ['schema.sql', '0001_add_indexes.sql'] };
   }
 
-  async uploadCandidate({ workerName, secretFilePath }) {
+  async uploadCandidate({ workerName, secretFilePath, configPath }) {
     this.calls.push({ operation: 'upload', secretFilePath });
+    this.configPaths.push({ operation: 'upload', configPath });
     this.maybeFail('upload');
     this.resources.worker = { kind: 'worker', name: workerName, providerId: workerName };
-    return { workerName, versionId: 'version-001' };
+    return { workerName, versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee' };
   }
 
-  async deployCandidate({ versionId }) {
+  async deployCandidate({ versionId, configPath }) {
     this.calls.push('deploy');
+    this.configPaths.push({ operation: 'deploy', configPath });
     this.maybeFail('deploy');
     return { versionId, state: 'deployed' };
   }
 
-  async inspectCandidate({ versionId }) {
+  async inspectCandidate({ versionId, configPath }) {
     this.calls.push('inspect-candidate');
+    this.configPaths.push({ operation: 'inspect-candidate', configPath });
     return { versionId, state: 'observed' };
   }
 
@@ -141,7 +152,7 @@ class FakeProvider {
     this.calls.push({ operation: 'delete-d1', name });
     const current = this.resources.d1.find((resource) => resource.name === name);
     if (current?.providerId !== providerId) throw new Error('provider ID mismatch');
-    this.resources.d1 = this.resources.d1.filter((resource) => resource.name !== name);
+    if (!this.deleteNoOp) this.resources.d1 = this.resources.d1.filter((resource) => resource.name !== name);
     return { name, state: 'deleted' };
   }
 
@@ -149,7 +160,7 @@ class FakeProvider {
     this.calls.push({ operation: 'delete-vectorize', name });
     const current = this.resources.vectorize.find((resource) => resource.name === name);
     if (current?.providerId !== providerId || current.dimensions !== dimensions || current.metric !== metric) throw new Error('provider attributes mismatch');
-    this.resources.vectorize = this.resources.vectorize.filter((resource) => resource.name !== name);
+    if (!this.deleteNoOp) this.resources.vectorize = this.resources.vectorize.filter((resource) => resource.name !== name);
     return { name, state: 'deleted' };
   }
 }
@@ -202,6 +213,16 @@ describe('transactional provisioning', () => {
       'identify', 'capabilities', 'inventory', 'create-d1', 'create-vectorize', 'stage-secret', 'migrations', 'upload', 'deploy', 'inspect-candidate',
     ]);
     expect(provider.calls.find((call) => typeof call === 'object' && call.operation === 'upload').secretFilePath).toBe('ephemeral-secret-file.json');
+  });
+
+  it('uses one account-pinned bootstrap config for capability, inventory, and resource creation', async () => {
+    const provider = new FakeProvider();
+    await provision(options(provider, memoryStore(), 'tx-bootstrap-config-001'));
+
+    const bootstrapOperations = provider.configPaths.filter(({ operation }) => ['capabilities', 'inventory', 'create-d1', 'create-vectorize'].includes(operation));
+    expect(bootstrapOperations).not.toHaveLength(0);
+    expect(new Set(bootstrapOperations.map(({ configPath }) => configPath)).size).toBe(1);
+    expect(bootstrapOperations.every(({ configPath }) => typeof configPath === 'string' && configPath.length > 0)).toBe(true);
   });
 
   it('preserves unrelated pre-existing resources while provisioning unique names', async () => {
@@ -298,8 +319,8 @@ describe('transactional provisioning', () => {
     expect(provider.calls).not.toContain('upload');
   });
 
-  it('re-stages an ephemeral secret after a migration failure before upload', async () => {
-    const provider = new FakeProvider({ failAt: 'migration' });
+  it('re-stages an ephemeral secret after a migration failure before upload when the provider attests retry safety', async () => {
+    const provider = new FakeProvider({ failAt: 'migration', migrationRetrySafe: true });
     const store = memoryStore();
     await expect(provision(options(provider, store, 'tx-resume-migration-001'))).rejects.toBeTruthy();
     provider.failAt = null;
@@ -307,6 +328,17 @@ describe('transactional provisioning', () => {
     const result = await provision(options(provider, store, 'tx-resume-migration-001'));
     expect(result.ledger.state).toBe('validated');
     expect(provider.calls.filter((call) => typeof call === 'object' && call.operation === 'stage-secret')).toHaveLength(2);
+  });
+
+  it('fails closed on an uncertain migration state without provider retry-safety evidence', async () => {
+    const provider = new FakeProvider({ failAt: 'migration' });
+    const store = memoryStore();
+    await expect(provision(options(provider, store, 'tx-uncertain-migration-001'))).rejects.toBeTruthy();
+    provider.failAt = null;
+
+    await expect(provision(options(provider, store, 'tx-uncertain-migration-001'))).rejects.toMatchObject({ code: 'uncertain_migration_state' });
+    expect(provider.calls.filter((call) => call === 'migrations')).toHaveLength(1);
+    expect(provider.calls.filter((call) => typeof call === 'object' && call.operation === 'stage-secret')).toHaveLength(1);
   });
 
   it('does not adopt or delete a resource after an interrupted unrecorded create', async () => {
@@ -367,6 +399,17 @@ describe('ownership-safe rollback', () => {
     expect(provider.calls.some((call) => typeof call === 'object' && call.operation.startsWith('delete-'))).toBe(false);
     expect(provider.resources.vectorize).toHaveLength(1);
     expect(provider.resources.d1).toHaveLength(1);
+  });
+
+  it('blocks rollback when an atomic delete hook does not prove post-delete absence', async () => {
+    const provider = new FakeProvider({ deleteNoOp: true });
+    const store = memoryStore();
+    const result = await provision(options(provider, store, 'tx-rollback-unverified-delete'));
+    const rolledBack = await rollback({ ledger: result.ledger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+
+    expect(rolledBack.rollback.state).toBe('blocked');
+    expect(rolledBack.rollback.actions).toEqual([expect.objectContaining({ resource: 'vectorize', state: 'delete_unverified' })]);
+    expect(provider.resources.vectorize).toHaveLength(1);
   });
 
   it('blocks rollback when the provider identifier no longer matches', async () => {
