@@ -1,7 +1,9 @@
 import {
   EMBEDDING_MODEL,
+  MAX_CHUNK_TEXT_LENGTH,
   MAX_QUERY_LENGTH,
   MAX_TOP_K,
+  VECTOR_DIMENSION,
 } from './contract.js';
 import { classifyProviderError, CoreError, safeLogProviderFailure } from './errors.js';
 import { deriveVectorId, validateGeneration, validateSourceIdentity } from './identity.js';
@@ -10,6 +12,15 @@ import { validateIngestInput } from './reconciliation.js';
 function providerFailure(provider, operation, error) {
   safeLogProviderFailure(provider, operation, error);
   return classifyProviderError(provider, operation, error);
+}
+
+async function callD1(operation, callback) {
+  try {
+    return await callback();
+  } catch (error) {
+    if (error instanceof CoreError) throw error;
+    throw providerFailure('D1', operation, error);
+  }
 }
 
 async function callProvider(provider, operation, callback) {
@@ -23,21 +34,21 @@ async function callProvider(provider, operation, callback) {
 function embeddingValues(result) {
   const candidate = result?.data ?? result?.embedding ?? result?.result?.data;
   const values = Array.isArray(candidate?.[0]) ? candidate[0] : candidate;
-  if (!Array.isArray(values) || values.length === 0 || values.some((value) => typeof value !== 'number' || !Number.isFinite(value))) {
+  if (values.length !== VECTOR_DIMENSION || values.some((value) => typeof value !== 'number' || !Number.isFinite(value))) {
     throw new Error('Invalid embedding response.');
   }
   return values;
 }
 
-function validateText(value, label) {
-  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_QUERY_LENGTH || value.includes('\u0000')) {
+function validateText(value, label, maxLength) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > maxLength || value.includes('\u0000')) {
     throw new CoreError('VALIDATION_ERROR', `Invalid ${label}.`, 400);
   }
   return value;
 }
 
 function validateSearchQuery(value) {
-  const query = validateText(value, 'query');
+  const query = validateText(value, 'query', MAX_QUERY_LENGTH);
   if (
     query.includes('\\')
     || query.startsWith('/')
@@ -52,7 +63,7 @@ function validateSearchQuery(value) {
 }
 
 export async function embedText(ai, text) {
-  const value = validateText(text, 'text');
+  const value = validateText(text, 'text', MAX_CHUNK_TEXT_LENGTH);
   if (!ai || typeof ai.run !== 'function') throw new CoreError('PROVIDER_ERROR', 'Provider operation failed.', 502);
   const result = await callProvider('Workers AI', 'embed', () => ai.run(EMBEDDING_MODEL, { text: [value] }));
   try {
@@ -63,26 +74,34 @@ export async function embedText(ai, text) {
 }
 
 export async function embedQuery(ai, query) {
-  return embedText(ai, validateSearchQuery(query));
+  const value = validateSearchQuery(query);
+  if (!ai || typeof ai.run !== 'function') throw new CoreError('PROVIDER_ERROR', 'Provider operation failed.', 502);
+  const result = await callProvider('Workers AI', 'embed', () => ai.run(EMBEDDING_MODEL, { text: [value] }));
+  try {
+    return embeddingValues(result);
+  } catch (error) {
+    throw providerFailure('Workers AI', 'embed', error);
+  }
 }
 
 async function recordVectorOutcome(store, vectorId, ok) {
-  await store.recordCleanupResult({ vectorId, ok });
+  await callD1('cleanup', () => store.recordCleanupResult({ vectorId, ok }));
   return { vectorId, ok };
 }
 
 async function deleteVector(store, vectorize, vectorId) {
   try {
-    await callProvider('Vectorize', 'delete', () => vectorize.delete([vectorId]));
-    return recordVectorOutcome(store, vectorId, true);
+    await callProvider('Vectorize', 'delete', () => vectorize.deleteByIds([vectorId]));
   } catch (error) {
     await recordVectorOutcome(store, vectorId, false);
     return { vectorId, ok: false, error };
   }
+  await recordVectorOutcome(store, vectorId, true);
+  return { vectorId, ok: true };
 }
 
 async function drainCleanup(store, vectorize, limit = 1000) {
-  const rows = await store.listCleanupBatch(limit);
+  const rows = await callD1('query', () => store.listCleanupBatch(limit));
   const outcomes = [];
   for (const row of rows) outcomes.push(await deleteVector(store, vectorize, row.vector_id));
   return outcomes;
@@ -100,11 +119,37 @@ export async function ingestChunks(store, ai, vectorize, input) {
     throw new CoreError('PROVIDER_ERROR', 'Provider operation failed.', 502);
   }
 
+  const pendingChunks = value.chunks.map((chunk) => ({
+    ordinal: chunk.ordinal,
+    text: chunk.text,
+    vectorState: 'pending',
+  }));
+  await callD1('upsert', () => store.appendChunks({
+    sourceId: value.sourceId,
+    generation: value.generation,
+    chunks: pendingChunks,
+  }));
+
   const results = [];
   for (const chunk of value.chunks) {
     const vectorId = await deriveVectorId(value.sourceId, value.generation, chunk.ordinal);
+    let vector;
     try {
-      const vector = await embedText(ai, chunk.text);
+      vector = await embedText(ai, chunk.text);
+    } catch (error) {
+      await callD1('upsert', () => store.appendChunks({
+        sourceId: value.sourceId,
+        generation: value.generation,
+        chunks: value.chunks.map((stagedChunk) => ({
+          ordinal: stagedChunk.ordinal,
+          text: stagedChunk.text,
+          vectorState: 'failed',
+          vectorError: 'PROVIDER_ERROR',
+        })),
+      }));
+      throw error;
+    }
+    try {
       await callProvider('Vectorize', 'upsert', () => vectorize.upsert([{
         id: vectorId,
         values: vector,
@@ -114,23 +159,25 @@ export async function ingestChunks(store, ai, vectorize, input) {
           ordinal: chunk.ordinal,
         },
       }]));
-      const appended = await store.appendChunks({
+    } catch (error) {
+      await callD1('upsert', () => store.appendChunks({
+        sourceId: value.sourceId,
+        generation: value.generation,
+        chunks: value.chunks.map((stagedChunk) => ({
+          ordinal: stagedChunk.ordinal,
+          text: stagedChunk.text,
+          vectorState: 'failed',
+          vectorError: 'PROVIDER_ERROR',
+        })),
+      }));
+      throw error;
+    }
+    const appended = await callD1('upsert', () => store.appendChunks({
         sourceId: value.sourceId,
         generation: value.generation,
         chunks: [{ ordinal: chunk.ordinal, text: chunk.text, vectorState: 'ready' }],
-      });
-      results.push({ ordinal: chunk.ordinal, vectorId, ...appended });
-    } catch (error) {
-      const safeError = error instanceof CoreError && error.code === 'PROVIDER_ERROR'
-        ? error
-        : providerFailure('Workers AI', 'embed', error);
-      await store.appendChunks({
-        sourceId: value.sourceId,
-        generation: value.generation,
-        chunks: [{ ordinal: chunk.ordinal, text: chunk.text, vectorState: 'failed', vectorError: 'PROVIDER_ERROR' }],
-      });
-      throw safeError;
-    }
+      }));
+    results.push({ ordinal: chunk.ordinal, vectorId, ...appended });
   }
   return { sourceId: value.sourceId, generation: value.generation, chunks: results };
 }
@@ -156,10 +203,10 @@ export async function searchActive(store, ai, vectorize, input) {
   const safeMatches = matches
     .filter((match) => typeof match?.id === 'string' && /^[0-9a-f]{64}$/.test(match.id))
     .map((match) => ({ id: match.id, score: typeof match.score === 'number' && Number.isFinite(match.score) ? match.score : null }));
-  const rows = await store.listActiveMatches(safeMatches.map((match) => match.id));
+  const rows = await callD1('query', () => store.listActiveMatches(safeMatches.map((match) => match.id)));
   const rowsById = new Map(rows.map((row) => [row.vector_id, row]));
+  const MAX_SNIPPET_LENGTH = 1000;
   return {
-    query,
     results: safeMatches
       .map((match) => {
         const row = rowsById.get(match.id);
@@ -172,7 +219,7 @@ export async function searchActive(store, ai, vectorize, input) {
           ordinal: row.ordinal,
           relativePath: row.relative_path,
           displayName: row.display_name,
-          text: row.chunk_text,
+          snippet: row.chunk_text.slice(0, MAX_SNIPPET_LENGTH),
         };
       })
       .filter(Boolean),
@@ -181,18 +228,18 @@ export async function searchActive(store, ai, vectorize, input) {
 
 export async function deleteSourceData(store, vectorize, sourceId) {
   const identity = validateSourceIdentity({ sourceId, relativePath: 'source' });
-  const deleted = await store.deleteSource(identity.sourceId);
+  const deleted = await callD1('upsert', () => store.deleteSource(identity.sourceId));
   const outcomes = await drainCleanup(store, vectorize);
   throwIfCleanupFailed(outcomes);
   return { ...deleted, cleaned: outcomes.length };
 }
 
 export async function purgeCoreData(store, vectorize) {
-  const prepared = await store.preparePurge();
+  const prepared = await callD1('cleanup', () => store.preparePurge());
   const outcomes = [];
   for (const vectorId of prepared.vectorIds) outcomes.push(await deleteVector(store, vectorize, vectorId));
   if (outcomes.every((outcome) => outcome.ok === true)) {
-    return store.purgeAll({ remoteCleanupConfirmed: true });
+    return callD1('cleanup', () => store.purgeAll({ remoteCleanupConfirmed: true }));
   }
   throw new CoreError('PROVIDER_ERROR', 'Provider operation failed.', 502);
 }
@@ -211,4 +258,3 @@ export async function retryCleanup(store, vectorize, limit) {
 }
 
 export { validateSearchQuery };
-

@@ -1,10 +1,11 @@
 import { requireCoreAuth } from './auth.js';
 import { API_VERSION, CORE_PROFILE, RELEASE_VERSION } from './contract.js';
-import { CoreError, errorResponse } from './errors.js';
+import { CoreError, errorResponse, safeLogProviderFailure } from './errors.js';
 import { CORE_MANIFEST } from './manifest.js';
 import { createCoreStore } from './storage.js';
 import {
   deleteSourceData,
+  embedText,
   ingestChunks,
   purgeCoreData,
   retryCleanup,
@@ -69,28 +70,65 @@ async function diagnostics(env) {
   const components = {
     d1: { ok: false },
     migrations: { ok: false },
+    cleanup: { ok: false, pending: 0 },
     vectorize: { ok: false },
     ai: { ok: false },
   };
-  const store = storeFor(env);
+  let store;
   try {
-    const migrationState = await store.readMigrationState();
-    components.d1 = { ok: true };
-    components.migrations = { ok: true, schemaVersion: migrationState.schemaVersion };
+    store = createCoreStore(env);
   } catch (error) {
-    components.d1 = { ok: true };
-    components.migrations = { ok: false, code: error instanceof CoreError ? error.code : 'INTERNAL_ERROR' };
+    safeLogProviderFailure('D1', 'query', error);
+    components.d1 = { ok: false, code: 'PROVIDER_ERROR' };
+    components.migrations = { ok: false, code: 'PROVIDER_ERROR' };
+    components.cleanup = { ok: false, pending: 0, code: 'PROVIDER_ERROR' };
+  }
+  try {
+    if (store) {
+      const migrationState = await store.readMigrationState();
+      const rawLegacyState = migrationState.runtime?.legacy_upgrade;
+      let legacyState = 'unknown';
+      if (typeof rawLegacyState === 'string') {
+        try {
+          const parsed = JSON.parse(rawLegacyState);
+          if (['ready', 'rebuild_required', 'not_applicable'].includes(parsed?.state)) legacyState = parsed.state;
+        } catch {
+          legacyState = 'unknown';
+        }
+      }
+      components.d1 = { ok: true };
+      components.migrations = { ok: true, schemaVersion: migrationState.schemaVersion, state: legacyState };
+    }
+  } catch (error) {
+    if (error instanceof CoreError && error.code === 'SCHEMA_INCOMPATIBLE') {
+      components.d1 = { ok: true };
+      components.migrations = { ok: false, code: 'SCHEMA_INCOMPATIBLE' };
+    } else {
+      safeLogProviderFailure('D1', 'query', error);
+      components.d1 = { ok: false, code: 'PROVIDER_ERROR' };
+      components.migrations = { ok: false, code: 'PROVIDER_ERROR' };
+    }
+  }
+  try {
+    if (!store) throw new Error('D1 unavailable.');
+    const cleanup = await store.listCleanupBatch(1000);
+    components.cleanup = { ok: true, pending: cleanup.length };
+  } catch (error) {
+    if (components.d1.ok) safeLogProviderFailure('D1', 'query', error);
+    components.d1 = { ok: false, code: 'PROVIDER_ERROR' };
+    components.cleanup = { ok: false, pending: 0, code: 'PROVIDER_ERROR' };
   }
   try {
     if (!env?.VECTOR_INDEX || typeof env.VECTOR_INDEX.describe !== 'function') throw new Error('Vectorize unavailable.');
     await env.VECTOR_INDEX.describe();
     components.vectorize = { ok: true };
   } catch {
+    safeLogProviderFailure('Vectorize', 'describe', new Error('Vectorize probe failed.'));
     components.vectorize = { ok: false, code: 'PROVIDER_ERROR' };
   }
   try {
     if (!env?.AI || typeof env.AI.run !== 'function') throw new Error('Workers AI unavailable.');
-    await env.AI.run('@cf/baai/bge-base-en-v1.5', { text: ['diagnostic probe'] });
+    await embedText(env.AI, 'diagnostic probe');
     components.ai = { ok: true };
   } catch {
     components.ai = { ok: false, code: 'PROVIDER_ERROR' };
@@ -106,6 +144,17 @@ async function diagnostics(env) {
 async function protectedRequest(request, env, pathname, url) {
   requireCoreAuth(request, env);
   if (pathname === ROUTES.diagnostics && request.method === 'GET') return json(await diagnostics(env));
+  if (pathname === ROUTES.diagnostics) fail('METHOD_NOT_ALLOWED', 'Method not allowed.', 405);
+
+  const isKnownRoute = pathname === ROUTES.diagnostics
+    || pathname === ROUTES.ingest
+    || pathname === ROUTES.search
+    || pathname === ROUTES.deleteSource
+    || pathname === ROUTES.purge
+    || pathname === ROUTES.cleanup
+    || pathname === ROUTES.reconcile
+    || pathname.startsWith(`${ROUTES.reconcile}/`);
+  if (!isKnownRoute) fail('NOT_FOUND', 'Not found.', 404);
 
   if (request.method !== 'POST') fail('METHOD_NOT_ALLOWED', 'Method not allowed.', 405);
   const body = await parseBody(request);
@@ -122,7 +171,7 @@ async function protectedRequest(request, env, pathname, url) {
   if (pathname === ROUTES.search) return json(await searchActive(store, env.AI, env.VECTOR_INDEX, body));
   if (pathname === ROUTES.deleteSource) return json(await deleteSourceData(store, env.VECTOR_INDEX, body.sourceId ?? body.source_id));
   if (pathname === ROUTES.purge) {
-    if (body.confirm !== true && body.confirmation !== 'PURGE_CORE_DATA') {
+    if (body.confirmation !== 'PURGE_CORE_DATA' && body.confirm !== 'PURGE_CORE_DATA') {
       fail('PURGE_CONFIRMATION_REQUIRED', 'Explicit purge confirmation is required.');
     }
     return json(await purgeCoreData(store, env.VECTOR_INDEX));
@@ -139,10 +188,14 @@ export async function handleRequest(request, env) {
   const url = new URL(request.url);
   const pathname = url.pathname.replace(/\/$/, '') || '/';
   try {
-    if (request.method === 'GET' && pathname === ROUTES.health) {
-      return json({ status: 'ok', profile: CORE_PROFILE, apiVersion: API_VERSION });
+    if (pathname === ROUTES.health) {
+      if (request.method !== 'GET') fail('METHOD_NOT_ALLOWED', 'Method not allowed.', 405);
+      return json({ status: 'ok', service: 'meridian-core' });
     }
-    if (request.method === 'GET' && pathname === ROUTES.version) return json(CORE_MANIFEST);
+    if (pathname === ROUTES.version) {
+      if (request.method !== 'GET') fail('METHOD_NOT_ALLOWED', 'Method not allowed.', 405);
+      return json(CORE_MANIFEST);
+    }
     return await protectedRequest(request, env, pathname, url);
   } catch (error) {
     return errorResponse(error);
@@ -151,4 +204,3 @@ export async function handleRequest(request, env) {
 
 const worker = { fetch: handleRequest };
 export default worker;
-

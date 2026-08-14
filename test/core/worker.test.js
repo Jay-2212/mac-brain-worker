@@ -27,9 +27,9 @@ function providerBindings(options = {}) {
       if (options.query) return options.query(vector, optionsForQuery, vectors);
       return { matches: [...vectors.keys()].map((id, index) => ({ id, score: 1 - index / 10 })) };
     },
-    async delete(ids) {
-      calls.push({ provider: 'Vectorize', operation: 'delete', ids });
-      if (options.delete) return options.delete(ids);
+    async deleteByIds(ids) {
+      calls.push({ provider: 'Vectorize', operation: 'deleteByIds', ids });
+      if (options.deleteByIds) return options.deleteByIds(ids);
       return { count: ids.length };
     },
     async describe() {
@@ -61,6 +61,7 @@ function createEnv(options = {}) {
       { version: 1, name: 'core-foundation' },
       { version: 2, name: 'core-indexes' },
     ],
+    ...(options.coreOptions ?? {}),
   });
   const providers = providerBindings(options);
   return {
@@ -98,7 +99,7 @@ describe('Core Worker routes', () => {
     const { env } = createEnv();
     const health = await handleRequest(new Request('https://core.test/health'), env);
     expect(health.status).toBe(200);
-    expect(await jsonResponse(health)).toMatchObject({ status: 'ok', profile: 'core' });
+    expect(await jsonResponse(health)).toEqual({ status: 'ok', service: 'meridian-core' });
 
     const version = await handleRequest(new Request('https://core.test/version'), env);
     expect(version.status).toBe(200);
@@ -127,18 +128,83 @@ describe('Core Worker routes', () => {
     expect(search.status).toBe(200);
     const body = await jsonResponse(search);
     expect(body.results).toHaveLength(1);
+    expect(body).not.toHaveProperty('query');
     expect(body.results[0]).toMatchObject({
       sourceId: 'source-123',
       generation: 'generation-a',
       ordinal: 0,
       relativePath: 'notes/brief.md',
-      text: 'safe document chunk',
+      snippet: 'safe document chunk',
     });
+    expect(body.results[0]).not.toHaveProperty('text');
     expect(body.results[0]).toHaveProperty('score');
     expect(calls.some((call) => call.provider === 'AI' && call.operation === 'run')).toBe(true);
     expect(calls.some((call) => call.provider === 'Vectorize' && call.operation === 'upsert')).toBe(true);
     expect(calls.some((call) => call.provider === 'Vectorize' && call.operation === 'query')).toBe(true);
     expect(state.sources.get('source-123').active_generation).toBe('generation-a');
+  });
+
+  it('stages every chunk as pending before the first provider call', async () => {
+    let observedPending;
+    const { env, state } = createEnv({
+      aiRun: vi.fn(async () => {
+        if (observedPending === undefined) observedPending = [...state.chunks.values()].map((row) => row.vector_state);
+        return { data: [Array.from({ length: 768 }, (_, index) => index / 768)] };
+      }),
+    });
+    const begin = await handleRequest(new Request('https://core.test/api/v1/sources/reconcile/begin', authorizedInit({
+      sourceId: 'source-123', generation: 'generation-a', relativePath: 'notes/brief.md', expectedChunks: 2,
+    })), env);
+    expect(begin.status).toBe(200);
+    const ingest = await handleRequest(new Request('https://core.test/api/v1/ingest', authorizedInit({
+      sourceId: 'source-123', generation: 'generation-a', chunks: [
+        { ordinal: 0, text: 'first chunk' },
+        { ordinal: 1, text: 'second chunk' },
+      ],
+    })), env);
+    expect(ingest.status).toBe(200);
+    expect(observedPending).toEqual(['pending', 'pending']);
+  });
+
+  it('does not call providers or misclassify a staging D1 failure as Workers AI', async () => {
+    const { env, calls, state } = createEnv({ coreOptions: { appendFailure: true } });
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => warnings.push(args);
+    try {
+      const begin = await handleRequest(new Request('https://core.test/api/v1/sources/reconcile/begin', authorizedInit({
+        sourceId: 'source-123', generation: 'generation-a', relativePath: 'notes/brief.md', expectedChunks: 1,
+      })), env);
+      expect(begin.status).toBe(200);
+      const ingest = await handleRequest(new Request('https://core.test/api/v1/ingest', authorizedInit({
+        sourceId: 'source-123', generation: 'generation-a', chunks: [{ ordinal: 0, text: 'safe chunk' }],
+      })), env);
+      expect(ingest.status).toBe(502);
+      expect(await jsonResponse(ingest)).toEqual({ error: { code: 'PROVIDER_ERROR', message: 'Provider operation failed.' } });
+      expect(calls).toEqual([]);
+      expect(JSON.stringify(warnings)).toContain('D1');
+      expect(JSON.stringify(warnings)).not.toContain('Workers AI');
+      expect(state.chunks.size).toBe(0);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  it('rejects a Workers AI embedding with the wrong dimension before Vectorize upsert', async () => {
+    const { env, calls, state } = createEnv({
+      aiRun: vi.fn(async () => ({ data: [[1, 2, 3]] })),
+    });
+    const begin = await handleRequest(new Request('https://core.test/api/v1/sources/reconcile/begin', authorizedInit({
+      sourceId: 'source-123', generation: 'generation-a', relativePath: 'notes/brief.md', expectedChunks: 1,
+    })), env);
+    expect(begin.status).toBe(200);
+    const ingest = await handleRequest(new Request('https://core.test/api/v1/ingest', authorizedInit({
+      sourceId: 'source-123', generation: 'generation-a', chunks: [{ ordinal: 0, text: 'safe chunk' }],
+    })), env);
+    expect(ingest.status).toBe(502);
+    expect(await jsonResponse(ingest)).toEqual({ error: { code: 'PROVIDER_ERROR', message: 'Provider operation failed.' } });
+    expect(calls.some((call) => call.provider === 'Vectorize' && call.operation === 'upsert')).toBe(false);
+    expect([...state.chunks.values()][0].vector_state).toBe('failed');
   });
 
   it('returns generic provider errors and leaves a failed replacement staged', async () => {
@@ -179,7 +245,7 @@ describe('Core Worker routes', () => {
     expect(failed.status).toBe(502);
     const search = await handleRequest(new Request('https://core.test/api/v1/search', authorizedInit({ query: 'safe query' })), env);
     expect(search.status).toBe(200);
-    expect((await jsonResponse(search)).results).toMatchObject([{ generation: 'generation-a', text: 'safe document chunk' }]);
+    expect((await jsonResponse(search)).results).toMatchObject([{ generation: 'generation-a', snippet: 'safe document chunk' }]);
     expect(state.sources.get('source-123').active_generation).toBe('generation-a');
   });
 
@@ -192,7 +258,7 @@ describe('Core Worker routes', () => {
     const second = await handleRequest(new Request('https://core.test/api/v1/sources/delete', authorizedInit({ sourceId: 'source-123' })), env);
     expect(second.status).toBe(200);
     expect(await jsonResponse(second)).toMatchObject({ state: 'deleted' });
-    expect(calls.filter((call) => call.provider === 'Vectorize' && call.operation === 'delete')).toHaveLength(1);
+    expect(calls.filter((call) => call.provider === 'Vectorize' && call.operation === 'deleteByIds')).toHaveLength(1);
     expect(state.sources.get('source-123').active_generation).toBe(null);
   });
 
@@ -202,14 +268,16 @@ describe('Core Worker routes', () => {
     const denied = await handleRequest(new Request('https://core.test/api/v1/purge', authorizedInit({})), env);
     expect(denied.status).toBe(400);
     expect(await jsonResponse(denied)).toEqual({ error: { code: 'PURGE_CONFIRMATION_REQUIRED', message: 'Request failed.' } });
-    expect(calls.filter((call) => call.provider === 'Vectorize' && call.operation === 'delete')).toHaveLength(0);
+    expect(calls.filter((call) => call.provider === 'Vectorize' && call.operation === 'deleteByIds')).toHaveLength(0);
     expect(state.sources.has('source-123')).toBe(true);
 
-    const confirmed = await handleRequest(new Request('https://core.test/api/v1/purge', authorizedInit({ confirm: true })), env);
+    const booleanOnly = await handleRequest(new Request('https://core.test/api/v1/purge', authorizedInit({ confirm: true })), env);
+    expect(booleanOnly.status).toBe(400);
+    const confirmed = await handleRequest(new Request('https://core.test/api/v1/purge', authorizedInit({ confirmation: 'PURGE_CORE_DATA' })), env);
     expect(confirmed.status).toBe(200);
     expect(await jsonResponse(confirmed)).toEqual({ purged: true });
     expect(state.sources.size).toBe(0);
-    expect(calls.filter((call) => call.provider === 'Vectorize' && call.operation === 'delete')).toHaveLength(1);
+    expect(calls.filter((call) => call.provider === 'Vectorize' && call.operation === 'deleteByIds')).toHaveLength(1);
     const cleanupCall = state.calls.findIndex((call) => typeof call.sql === 'string' && /UPDATE VECTOR_CLEANUP SET STATE/i.test(call.sql));
     const deleteChunksCall = state.calls.findIndex((call) => typeof call.sql === 'string' && /DELETE FROM DOCUMENT_CHUNKS/i.test(call.sql));
     expect(cleanupCall).toBeGreaterThanOrEqual(0);
@@ -217,13 +285,13 @@ describe('Core Worker routes', () => {
   });
 
   it('retries cleanup within a bounded limit and reports each outcome', async () => {
-    const { env, calls } = createEnv({ delete: vi.fn(async () => { throw new Error('vector provider body'); }) });
+    const { env, calls } = createEnv({ deleteByIds: vi.fn(async () => { throw new Error('vector provider body'); }) });
     await seedActiveSource(env);
     const deleted = await handleRequest(new Request('https://core.test/api/v1/sources/delete', authorizedInit({ sourceId: 'source-123' })), env);
     expect(deleted.status).toBe(502);
     const retry = await handleRequest(new Request('https://core.test/api/v1/cleanup?limit=10', authorizedInit(undefined)), env);
     expect(retry.status).toBe(502);
-    expect(calls.filter((call) => call.provider === 'Vectorize' && call.operation === 'delete')).toHaveLength(2);
+    expect(calls.filter((call) => call.provider === 'Vectorize' && call.operation === 'deleteByIds')).toHaveLength(2);
   });
 
   it('returns safe structured diagnostics with component probes', async () => {
@@ -238,9 +306,75 @@ describe('Core Worker routes', () => {
         migrations: { ok: true, schemaVersion: 2 },
         vectorize: { ok: true },
         ai: { ok: true },
+        cleanup: { ok: true, pending: 0 },
       },
     });
     expect(JSON.stringify(body)).not.toMatch(/secret|document|private|Users|tmp/i);
     expect(calls.some((call) => call.provider === 'Vectorize' && call.operation === 'describe')).toBe(true);
+  });
+
+  it('reports safe migration and cleanup state and marks D1 diagnostics failures not ok', async () => {
+    const healthy = createEnv();
+    healthy.state.cleanup.set('a'.repeat(64), {
+      vector_id: 'a'.repeat(64), source_id: 'source-123', generation: 'generation-a', ordinal: 0,
+      state: 'queued', attempts: 0, last_error: null, created_at: 'cleanup-1',
+    });
+    const healthyResponse = await handleRequest(new Request('https://core.test/diagnostics', authorizedInit(undefined, 'GET')), healthy.env);
+    expect(healthyResponse.status).toBe(200);
+    expect(await jsonResponse(healthyResponse)).toMatchObject({
+      components: {
+        d1: { ok: true },
+        migrations: { ok: true, schemaVersion: 2 },
+        cleanup: { ok: true, pending: 1 },
+      },
+    });
+
+    const failed = createEnv({ coreOptions: { allFailure: true } });
+    const failedResponse = await handleRequest(new Request('https://core.test/diagnostics', authorizedInit(undefined, 'GET')), failed.env);
+    expect(failedResponse.status).toBe(200);
+    const failedBody = await jsonResponse(failedResponse);
+    expect(failedBody.components.d1).toMatchObject({ ok: false, code: 'PROVIDER_ERROR' });
+    expect(JSON.stringify(failedBody)).not.toContain('raw body');
+  });
+
+  it('returns a bounded snippet and never echoes a token-bearing query on success', async () => {
+    const { env } = createEnv();
+    const begin = await handleRequest(new Request('https://core.test/api/v1/sources/reconcile/begin', authorizedInit({
+      sourceId: 'source-123', generation: 'generation-a', relativePath: 'notes/brief.md', expectedChunks: 1,
+    })), env);
+    expect(begin.status).toBe(200);
+    const content = 'document-secret '.repeat(200);
+    const ingest = await handleRequest(new Request('https://core.test/api/v1/ingest', authorizedInit({
+      sourceId: 'source-123', generation: 'generation-a', chunks: [{ ordinal: 0, text: content }],
+    })), env);
+    expect(ingest.status).toBe(200);
+    const commit = await handleRequest(new Request('https://core.test/api/v1/sources/reconcile/commit', authorizedInit({
+      sourceId: 'source-123', generation: 'generation-a',
+    })), env);
+    expect(commit.status).toBe(200);
+    const query = 'query-token-secret';
+    const search = await handleRequest(new Request('https://core.test/api/v1/search', authorizedInit({ query })), env);
+    expect(search.status).toBe(200);
+    const body = await jsonResponse(search);
+    expect(JSON.stringify(body)).not.toContain(query);
+    expect(body.results[0]).not.toHaveProperty('text');
+    expect(body.results[0].snippet.length).toBeLessThanOrEqual(1000);
+    expect(body.results[0].snippet).toContain('document-secret');
+  });
+
+  it('returns 405 for known Core routes with unsupported methods', async () => {
+    const { env } = createEnv();
+    for (const path of ['/health', '/version', '/api/v1/search', '/api/v1/purge']) {
+      const response = await handleRequest(new Request(`https://core.test${path}`, {
+        method: path === '/health' || path === '/version' ? 'POST' : 'GET',
+        headers: { authorization: `Bearer ${TOKEN}` },
+      }), env);
+      expect(response.status).toBe(405);
+    }
+    const diagnostics = await handleRequest(new Request('https://core.test/diagnostics', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}` },
+    }), env);
+    expect(diagnostics.status).toBe(405);
   });
 });

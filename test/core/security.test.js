@@ -14,7 +14,7 @@ function createSecurityEnv() {
     VECTOR_INDEX: {
       upsert: vi.fn(async (...args) => { calls.push(['upsert', ...args]); return {}; }),
       query: vi.fn(async (...args) => { calls.push(['query', ...args]); return { matches: [] }; }),
-      delete: vi.fn(async (...args) => { calls.push(['delete', ...args]); return {}; }),
+      deleteByIds: vi.fn(async (...args) => { calls.push(['deleteByIds', ...args]); return {}; }),
       describe: vi.fn(async (...args) => { calls.push(['describe', ...args]); return {}; }),
     },
   };
@@ -94,4 +94,3 @@ describe('Core Worker privacy and input security', () => {
     }
   });
 });
-

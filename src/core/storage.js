@@ -108,7 +108,10 @@ export function createCoreStore(env) {
         if (existing.text_hash !== textHash) fail('CHUNK_CONFLICT', 'Chunk text changed for an existing ordinal.');
         repeated += 1;
         vectorIds.push(existing.vector_id);
-        if (existing.vector_state !== chunk.vectorState && chunk.vectorState === 'ready') {
+        if (
+          existing.vector_state !== chunk.vectorState
+          && (chunk.vectorState === 'ready' || (existing.vector_state === 'pending' && chunk.vectorState === 'failed'))
+        ) {
           await query(db,
             'UPDATE document_chunks SET vector_state = ?, vector_error = ? WHERE source_id = ? AND generation = ? AND ordinal = ?',
             chunk.vectorState, chunk.vectorError, value.sourceId, value.generation, chunk.ordinal,

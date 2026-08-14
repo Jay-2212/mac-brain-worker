@@ -8,6 +8,8 @@ export function createCoreMockEnv(options = {}) {
     cleanup: new Map(options.cleanup ?? []),
     calls: [],
     batchFailureAt: options.batchFailureAt ?? null,
+    appendFailure: options.appendFailure ?? false,
+    allFailure: options.allFailure ?? false,
   };
 
   function key(sourceId, generation) {
@@ -49,6 +51,7 @@ export function createCoreMockEnv(options = {}) {
       },
       async all() {
         state.calls.push({ method: 'all', sql, args });
+        if (state.allFailure) throw new Error('simulated D1 read failure with raw body');
         if (normalized.includes('FROM CORE_SCHEMA_MIGRATIONS')) {
           return { results: [...state.migrations].sort((a, b) => a.version - b.version) };
         }
@@ -126,6 +129,7 @@ export function createCoreMockEnv(options = {}) {
           return { success: true };
         }
         if (normalized.startsWith('INSERT INTO DOCUMENT_CHUNKS')) {
+          if (state.appendFailure) throw new Error('simulated D1 append failure with raw body');
           const [sourceId, generation, ordinal, chunkText, textHash, vectorId, vectorState, vectorError] = args;
           state.chunks.set(chunkKey(sourceId, generation, ordinal), {
             source_id: sourceId,
