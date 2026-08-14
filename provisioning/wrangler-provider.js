@@ -44,8 +44,9 @@ export function parseD1List(text) {
 
 export function parseVectorizeList(text) {
   return tableRows(text, ['name', 'dimensions', 'metric'], 'vectorize list').map(({ name, dimensions, metric }) => {
-    const parsedDimensions = Number.parseInt(dimensions, 10);
-    if (!Number.isInteger(parsedDimensions) || parsedDimensions < 1 || !['cosine', 'euclidean', 'dot-product'].includes(metric)) {
+    if (!/^\d+$/.test(dimensions)) throw new ProviderCommandError('vectorize list response parsing', 0);
+    const parsedDimensions = Number(dimensions);
+    if (!Number.isSafeInteger(parsedDimensions) || parsedDimensions < 1 || !['cosine', 'euclidean', 'dot-product'].includes(metric)) {
       throw new ProviderCommandError('vectorize list response parsing', 0);
     }
     return { providerId: name, name, dimensions: parsedDimensions, metric };
