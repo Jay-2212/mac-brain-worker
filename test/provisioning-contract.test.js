@@ -106,6 +106,20 @@ describe('Phase 5B release contract', () => {
     }))).toThrow(/dimension/i);
   });
 
+  it('rejects manifest paths excluded from the artifact digest', () => {
+    expect(() => validateReleaseManifest(validManifest({
+      worker: { ...validManifest().worker, entrypoint: '.dev.vars' },
+    }))).toThrow(/digest|artifact/i);
+
+    expect(() => validateReleaseManifest(validManifest({
+      migrations: { schemaPath: '.env', directory: 'migrations' },
+    }))).toThrow(/digest|artifact/i);
+
+    expect(() => validateReleaseManifest(validManifest({
+      migrations: { schemaPath: 'schema.sql', directory: '.meridian-phase5b-generated' },
+    }))).toThrow(/digest|artifact/i);
+  });
+
   it('rejects unknown fields and non-identifier Core binding aliases', () => {
     expect(() => validateReleaseManifest(validManifest({ unexpected: 'must-not-persist' }))).toThrow(/unknown|unexpected/i);
     expect(() => validateReleaseManifest(validManifest({

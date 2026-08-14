@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -38,6 +38,23 @@ describe('artifact source digest', () => {
 
     await writeFile(join(root, 'core.js'), 'export const workflow = false;\n');
     await expect(computeArtifactDigest(root)).rejects.toThrow(/forbidden workflow marker/i);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('requires manifest-referenced files and migration directories to be digest-covered', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-artifact-references-'));
+    await mkdir(join(root, 'src'), { recursive: true });
+    await mkdir(join(root, 'migrations'), { recursive: true });
+    await writeFile(join(root, 'src', 'index.js'), 'export default 1;\n');
+    await writeFile(join(root, 'schema.sql'), 'create table example(id integer);\n');
+    await writeFile(join(root, 'migrations', '0001_init.sql'), 'create index example_id on example(id);\n');
+
+    await expect(computeArtifactDigest(root, {
+      requiredPaths: ['src/index.js', 'schema.sql'],
+      requiredDirectories: ['migrations'],
+    })).resolves.toMatch(/^sha256:[0-9a-f]{64}$/);
+    await expect(computeArtifactDigest(root, { requiredPaths: ['missing.js'] })).rejects.toThrow(/not digest-covered/i);
+    await expect(computeArtifactDigest(root, { requiredPaths: ['.env'] })).rejects.toThrow(/not digest-covered/i);
     await rm(root, { recursive: true, force: true });
   });
 });
