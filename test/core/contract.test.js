@@ -84,6 +84,18 @@ describe('machine-readable Core errors', () => {
     expect(await response.json()).toEqual({ error: { code: 'VALIDATION_ERROR', message: 'Invalid request.' } });
   });
 
+  it('never returns a provider-shaped raw CoreError body', async () => {
+    const rawProviderBody = 'Workers AI upstream body: bearer-secret at /Users/jay/private.txt';
+    const response = errorResponse(new CoreError('PROVIDER_ERROR', rawProviderBody, 502));
+    const responseText = await response.text();
+
+    expect(response.status).toBe(502);
+    expect(responseText).not.toContain(rawProviderBody);
+    expect(JSON.parse(responseText)).toEqual({
+      error: { code: 'PROVIDER_ERROR', message: 'Provider operation failed.' },
+    });
+  });
+
   it('classifies and logs provider failures without raw provider text', () => {
     const providerFailure = new Error('provider body contains bearer-secret and /Users/jay/private.txt');
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});

@@ -1,5 +1,10 @@
 const SAFE_PROVIDER_NAMES = new Set(['D1', 'Vectorize', 'Workers AI']);
 const SAFE_OPERATION_NAMES = new Set(['embed', 'query', 'upsert', 'delete', 'describe', 'migrate', 'cleanup']);
+const SAFE_FIXED_MESSAGES = new Map([
+  ['INTERNAL_ERROR', 'Internal server error.'],
+  ['PROVIDER_ERROR', 'Provider operation failed.'],
+  ['UNAUTHORIZED', 'Authentication required.'],
+]);
 
 export class CoreError extends Error {
   constructor(code, message, status = 400) {
@@ -14,11 +19,15 @@ export function errorResponse(error) {
   const safeError = error instanceof CoreError
     ? error
     : new CoreError('INTERNAL_ERROR', 'Internal server error.', 500);
+  const message = SAFE_FIXED_MESSAGES.get(safeError.code)
+    ?? (safeError.code === 'VALIDATION_ERROR' && typeof safeError.message === 'string'
+      ? safeError.message
+      : 'Request failed.');
 
   return new Response(JSON.stringify({
     error: {
       code: safeError.code,
-      message: safeError.message,
+      message,
     },
   }), {
     status: safeError.status,

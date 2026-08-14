@@ -38,4 +38,23 @@ describe('Core compatibility manifest', () => {
     expect(serialized).not.toMatch(/Bearer\s|token|secret|password/i);
     expect(serialized).not.toMatch(/(?:^|[" ])\/(?:Users|tmp)\//);
   });
+
+  it('does not allow callers to mutate the version contract', () => {
+    const before = JSON.parse(JSON.stringify(getVersionResponse()));
+    const response = getVersionResponse();
+
+    try {
+      response.modules.push('tampered');
+      response.embedding.model = 'attacker-model';
+      response.protocol.mac_orchestrator.max = 'attacker-range';
+    } catch {
+      // A deeply frozen contract is expected to reject mutation in strict mode.
+    }
+
+    expect(Object.isFrozen(response)).toBe(true);
+    expect(Object.isFrozen(response.modules)).toBe(true);
+    expect(Object.isFrozen(response.embedding)).toBe(true);
+    expect(Object.isFrozen(response.protocol.mac_orchestrator)).toBe(true);
+    expect(getVersionResponse()).toEqual(before);
+  });
 });

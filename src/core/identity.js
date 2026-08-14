@@ -27,7 +27,7 @@ function validateRelativePath(value) {
     value.includes('\u0000') ||
     value.startsWith('/') ||
     /^[A-Za-z]:/.test(value) ||
-    /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(value) ||
+    /^[A-Za-z][A-Za-z0-9+.-]*:/.test(value) ||
     value.startsWith('./') ||
     value.endsWith('/') ||
     value.includes('//') ||

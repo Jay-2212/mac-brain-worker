@@ -8,7 +8,15 @@ import {
   VECTOR_METRIC,
 } from './contract.js';
 
-export const CORE_MANIFEST = Object.freeze({
+function deepFreeze(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.values(value).forEach(deepFreeze);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+export const CORE_MANIFEST = deepFreeze({
   api_version: API_VERSION,
   release_version: RELEASE_VERSION,
   schema_version: SCHEMA_VERSION,
