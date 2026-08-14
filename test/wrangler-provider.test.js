@@ -286,11 +286,28 @@ describe('Wrangler provider adapter', () => {
     await expect(provider.inventory()).rejects.not.toThrow(/document contents/);
     expect(ProviderCommandError).toBeTypeOf('function');
   });
+
+  it('fails closed when a successful inventory command returns an unrecognized response', async () => {
+    const runner = async (args) => (
+      (args[0] === 'd1' && args[1] === 'list') || (args[0] === 'vectorize' && args[1] === 'list')
+        ? { code: 0, stdout: 'ok' }
+        : { code: 0, stdout: 'ok' }
+    );
+    const provider = createWranglerProvider({ runner, profile: 'meridian' });
+
+    await expect(provider.inventory()).rejects.toMatchObject({ code: 'provider_response_invalid' });
+  });
 });
 
 describe('Wrangler output parsers', () => {
   it('parses inventory table rows without retaining raw output', () => {
     expect(parseD1List('│ uuid │ name │\n│ id-1 │ db-1 │')).toEqual([{ providerId: 'id-1', name: 'db-1' }]);
     expect(parseVectorizeList('│ name │ dimensions │ metric │\n│ idx-1 │ 768 │ cosine │')).toEqual([{ providerId: 'idx-1', name: 'idx-1', dimensions: 768, metric: 'cosine' }]);
+  });
+
+  it('rejects unrecognized or malformed inventory tables instead of returning empty state', () => {
+    expect(() => parseD1List('ok')).toThrow(/response parsing|provider/i);
+    expect(() => parseD1List('│ uuid │ name │\n│ only-one-cell │')).toThrow(/response parsing|provider/i);
+    expect(() => parseVectorizeList('│ name │ dimensions │ metric │\n│ idx-1 │ not-a-number │ cosine │')).toThrow(/response parsing|provider/i);
   });
 });
