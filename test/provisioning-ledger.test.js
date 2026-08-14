@@ -1,0 +1,109 @@
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import {
+  createLedger,
+  loadLedger,
+  persistLedger,
+  recordMutation,
+} from '../provisioning/ledger.js';
+import { withGeneratedBearerSecret } from '../provisioning/secrets.js';
+
+const MANIFEST = {
+  kind: 'meridian-release-manifest',
+  manifestVersion: 1,
+  releaseVersion: '5.0.0-candidate.1',
+  apiVersion: 'core.v1',
+  schemaVersion: 'core.v1',
+  profile: { name: 'core', modules: ['core', 'semantic-search'] },
+  workersAI: { model: '@cf/baai/bge-base-en-v1.5', vectorDimensions: 768 },
+  compatibility: { macOrchestrator: { min: '5.0.0', max: '5.x' }, migrations: { min: 0, max: 1 } },
+  worker: {
+    namePrefix: 'meridian-core',
+    entrypoint: 'src/index.js',
+    compatibilityDate: '2026-08-01',
+    bindings: { d1: 'DB', vectorize: 'VECTOR_INDEX', ai: 'AI' },
+    credentialSecretName: 'MERIDIAN_CORE_TOKEN',
+  },
+  resources: {
+    d1: { namePrefix: 'meridian-d1' },
+    vectorize: { namePrefix: 'meridian-index', dimensions: 768, metric: 'cosine' },
+  },
+  migrations: { schemaPath: 'schema.sql', directory: 'migrations' },
+  artifact: { sourceDigest: `sha256:${'a'.repeat(64)}` },
+};
+
+const ACCOUNT = { profile: 'meridian', accountId: 'a'.repeat(32) };
+const INVENTORY = { worker: null, d1: [], vectorize: [] };
+
+describe('nonsecret transaction ledger', () => {
+  it('creates the complete resumable transaction shape', () => {
+    const ledger = createLedger({
+      transactionId: 'tx-ledger-001',
+      manifest: MANIFEST,
+      account: ACCOUNT,
+      inventory: INVENTORY,
+      now: '2026-08-14T12:00:00.000Z',
+    });
+
+    expect(ledger).toMatchObject({
+      ledgerVersion: 1,
+      transactionId: 'tx-ledger-001',
+      state: 'planned',
+      account: ACCOUNT,
+      preExisting: INVENTORY,
+      created: { d1: null, vectorize: null, worker: null },
+      deployment: null,
+      rollback: { state: 'not_started', actions: [] },
+    });
+    expect(ledger.secret).toEqual({ name: 'MERIDIAN_CORE_TOKEN', state: 'not_started' });
+  });
+
+  it('records mutations immutably and preserves the latest ledger state', () => {
+    const ledger = createLedger({ transactionId: 'tx-ledger-002', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY, now: '2026-08-14T12:00:00.000Z' });
+    const next = recordMutation(ledger, {
+      operation: 'create-d1',
+      status: 'started',
+      resource: { name: 'meridian-d1-tx-ledger-002' },
+    }, '2026-08-14T12:01:00.000Z');
+
+    expect(ledger.mutations).toEqual([]);
+    expect(next.mutations).toHaveLength(1);
+    expect(next.updatedAt).toBe('2026-08-14T12:01:00.000Z');
+  });
+
+  it('persists atomically with private file permissions and rejects secret material', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-ledger-'));
+    const path = join(root, 'transaction.json');
+    const ledger = createLedger({ transactionId: 'tx-ledger-003', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY, now: '2026-08-14T12:00:00.000Z' });
+
+    await persistLedger(path, ledger);
+    const loaded = await loadLedger(path);
+    expect(loaded.transactionId).toBe('tx-ledger-003');
+    expect((await stat(path)).mode & 0o777).toBe(0o600);
+    expect((await readFile(path, 'utf8')).includes('MERIDIAN_CORE_TOKEN')).toBe(true);
+
+    await expect(persistLedger(path, { ...ledger, secretValue: 'real-secret-value' }, ['real-secret-value'])).rejects.toThrow(/secret/i);
+    await rm(root, { recursive: true, force: true });
+  });
+});
+
+describe('one-shot bearer secret handoff', () => {
+  it('generates cryptographic bearer material and transfers it exactly once without returning it', async () => {
+    let transferred;
+    const result = await withGeneratedBearerSecret(async ({ name, take }) => {
+      expect(name).toBe('MERIDIAN_CORE_TOKEN');
+      transferred = take();
+      expect(transferred).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(() => take()).toThrow(/once|transferred/i);
+      return { providerStored: true };
+    }, {
+      name: 'MERIDIAN_CORE_TOKEN',
+      randomBytes: () => Buffer.alloc(32, 7),
+    });
+
+    expect(result).toEqual({ providerStored: true });
+    expect(JSON.stringify(result)).not.toContain(transferred);
+  });
+});
