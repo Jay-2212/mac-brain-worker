@@ -1,0 +1,274 @@
+import { describe, expect, it } from 'vitest';
+import { materializeResourceNames } from '../provisioning/config.js';
+import { createLedger, recordMutation } from '../provisioning/ledger.js';
+import { provision, rollback } from '../provisioning/provisioner.js';
+
+const MANIFEST = {
+  kind: 'meridian-release-manifest',
+  manifestVersion: 1,
+  releaseVersion: '5.0.0-candidate.1',
+  apiVersion: 'core.v1',
+  schemaVersion: 'core.v1',
+  profile: { name: 'core', modules: ['core', 'semantic-search'] },
+  workersAI: { model: '@cf/baai/bge-base-en-v1.5', vectorDimensions: 768 },
+  compatibility: { macOrchestrator: { min: '5.0.0', max: '5.x' }, migrations: { min: 0, max: 1 } },
+  worker: {
+    namePrefix: 'meridian-core',
+    entrypoint: 'src/index.js',
+    compatibilityDate: '2026-08-01',
+    bindings: { d1: 'DB', vectorize: 'VECTOR_INDEX', ai: 'AI' },
+    credentialSecretName: 'MERIDIAN_CORE_TOKEN',
+  },
+  resources: {
+    d1: { namePrefix: 'meridian-d1' },
+    vectorize: { namePrefix: 'meridian-index', dimensions: 768, metric: 'cosine' },
+  },
+  migrations: { schemaPath: 'schema.sql', directory: 'migrations' },
+  artifact: { sourceDigest: `sha256:${'a'.repeat(64)}` },
+};
+
+const ACCOUNT = { profile: 'meridian', accountId: 'a'.repeat(32) };
+
+function clone(value) {
+  return structuredClone(value);
+}
+
+class FakeProvider {
+  constructor({ failAt = null, preExisting = {} } = {}) {
+    this.failAt = failAt;
+    this.calls = [];
+    this.resources = {
+      worker: preExisting.worker || null,
+      d1: clone(preExisting.d1 || []),
+      vectorize: clone(preExisting.vectorize || []),
+    };
+  }
+
+  maybeFail(operation) {
+    if (this.failAt === operation) {
+      const error = new Error(`${operation} provider body contains document contents`);
+      error.code = `fake_${operation}_failed`;
+      throw error;
+    }
+  }
+
+  async identify() {
+    this.calls.push('identify');
+    return ACCOUNT;
+  }
+
+  async inspectCapabilities() {
+    this.calls.push('capabilities');
+    return {
+      workers: { available: true },
+      d1: { available: true },
+      vectorize: { available: true },
+      workersAI: { available: true, modelAvailable: true },
+    };
+  }
+
+  async inventory({ workerName } = {}) {
+    this.calls.push('inventory');
+    return {
+      worker: this.resources.worker?.name === workerName ? clone(this.resources.worker) : null,
+      d1: clone(this.resources.d1),
+      vectorize: clone(this.resources.vectorize),
+    };
+  }
+
+  async createD1({ name }) {
+    this.calls.push('create-d1');
+    this.maybeFail('d1');
+    const resource = { kind: 'd1', name, providerId: `d1-${name}` };
+    this.resources.d1.push(resource);
+    return resource;
+  }
+
+  async createVectorize({ name, dimensions, metric }) {
+    this.calls.push('create-vectorize');
+    this.maybeFail('vectorize');
+    const resource = { kind: 'vectorize', name, providerId: name, dimensions, metric };
+    this.resources.vectorize.push(resource);
+    return resource;
+  }
+
+  async putSecret({ name, value }) {
+    this.calls.push({ operation: 'put-secret', name, value });
+    this.maybeFail('secret');
+    return { name, state: 'stored' };
+  }
+
+  async applyMigrations() {
+    this.calls.push('migrations');
+    this.maybeFail('migration');
+    return { state: 'applied', applied: ['schema.sql', '0001_add_indexes.sql'] };
+  }
+
+  async uploadCandidate({ workerName }) {
+    this.calls.push('upload');
+    this.maybeFail('upload');
+    this.resources.worker = { kind: 'worker', name: workerName, providerId: workerName };
+    return { workerName, versionId: 'version-001' };
+  }
+
+  async deployCandidate({ versionId }) {
+    this.calls.push('deploy');
+    this.maybeFail('deploy');
+    return { versionId, state: 'deployed' };
+  }
+
+  async inspectCandidate({ versionId }) {
+    this.calls.push('inspect-candidate');
+    return { versionId, state: 'observed' };
+  }
+
+  async deleteD1({ name }) {
+    this.calls.push({ operation: 'delete-d1', name });
+    this.resources.d1 = this.resources.d1.filter((resource) => resource.name !== name);
+    return { name, state: 'deleted' };
+  }
+
+  async deleteVectorize({ name }) {
+    this.calls.push({ operation: 'delete-vectorize', name });
+    this.resources.vectorize = this.resources.vectorize.filter((resource) => resource.name !== name);
+    return { name, state: 'deleted' };
+  }
+}
+
+function memoryStore() {
+  let current = null;
+  return {
+    async load() { return current ? clone(current) : null; },
+    async save(ledger) { current = clone(ledger); },
+    get() { return current ? clone(current) : null; },
+  };
+}
+
+function options(provider, store, transactionId = 'tx-provision-001', extra = {}) {
+  return {
+    manifest: MANIFEST,
+    transactionId,
+    provider,
+    ledgerStore: store,
+    configPath: 'candidate.jsonc',
+    secretSink: ({ name, value }) => provider.putSecret({ name, value }),
+    validationRunner: async () => ({ complete: true, checks: [
+      { name: 'auth-negative', status: 'passed' },
+      { name: 'synthetic-ingest-search-delete', status: 'passed' },
+    ] }),
+    clock: () => '2026-08-14T12:00:00.000Z',
+    ...extra,
+  };
+}
+
+describe('transactional provisioning', () => {
+  it('provisions a clean namespace in the required order and returns no secret', async () => {
+    const provider = new FakeProvider();
+    const store = memoryStore();
+    const result = await provision(options(provider, store));
+
+    expect(result.ledger.state).toBe('validated');
+    expect(result.ledger.created.d1.createdByTransaction).toBe(true);
+    expect(result.ledger.created.vectorize.createdByTransaction).toBe(true);
+    expect(result.ledger.secret).toEqual({ name: 'MERIDIAN_CORE_TOKEN', state: 'stored' });
+    expect(JSON.stringify(result)).not.toMatch(/secret-value|document contents/);
+    expect(provider.calls.map((call) => typeof call === 'string' ? call : call.operation)).toEqual([
+      'identify', 'capabilities', 'inventory', 'create-d1', 'create-vectorize', 'put-secret', 'migrations', 'upload', 'deploy', 'inspect-candidate',
+    ]);
+  });
+
+  it('preserves unrelated pre-existing resources while provisioning unique names', async () => {
+    const provider = new FakeProvider({
+      preExisting: {
+        d1: [{ kind: 'd1', name: 'unrelated-db', providerId: 'old-d1' }],
+        vectorize: [{ kind: 'vectorize', name: 'unrelated-index', providerId: 'unrelated-index', dimensions: 768, metric: 'cosine' }],
+      },
+    });
+    const result = await provision(options(provider, memoryStore(), 'tx-provision-002'));
+
+    expect(result.ledger.preExisting.d1).toEqual([{ kind: 'd1', name: 'unrelated-db', providerId: 'old-d1' }]);
+    expect(provider.resources.d1.some(({ name }) => name === 'unrelated-db')).toBe(true);
+    expect(provider.resources.vectorize.some(({ name }) => name === 'unrelated-index')).toBe(true);
+  });
+
+  it('fails closed on an exact name collision before creating anything', async () => {
+    const names = materializeResourceNames(MANIFEST, 'tx-provision-003');
+    const provider = new FakeProvider({ preExisting: { d1: [{ kind: 'd1', name: names.d1.name, providerId: 'pre-existing-id' }] } });
+
+    await expect(provision(options(provider, memoryStore(), 'tx-provision-003'))).rejects.toMatchObject({ code: 'resource_name_collision' });
+    expect(provider.calls).toEqual(['identify', 'capabilities', 'inventory']);
+    expect(provider.calls.some((call) => call === 'delete-d1')).toBe(false);
+  });
+
+  it.each([
+    ['d1', 'create-d1'],
+    ['vectorize', 'create-vectorize'],
+    ['secret', 'put-secret'],
+    ['migration', 'migrations'],
+    ['upload', 'upload'],
+    ['deploy', 'deploy'],
+  ])('records a safe failed ledger at the %s boundary', async (failure, expectedCall) => {
+    const provider = new FakeProvider({ failAt: failure });
+    const store = memoryStore();
+
+    await expect(provision(options(provider, store, `tx-failure-${failure}`))).rejects.toMatchObject({ code: `fake_${failure}_failed` });
+    const ledger = store.get();
+    expect(ledger.state).toBe('failed');
+    expect(ledger.failure.operation).toBe(expectedCall);
+    expect(ledger.failure.message).not.toMatch(/document contents/);
+  });
+
+  it('resumes a partial failure without recreating a recorded D1', async () => {
+    const provider = new FakeProvider({ failAt: 'vectorize' });
+    const store = memoryStore();
+    await expect(provision(options(provider, store, 'tx-resume-001'))).rejects.toBeTruthy();
+    provider.failAt = null;
+
+    const result = await provision(options(provider, store, 'tx-resume-001'));
+    expect(result.ledger.state).toBe('validated');
+    expect(provider.calls.filter((call) => call === 'create-d1')).toHaveLength(1);
+    expect(provider.calls.filter((call) => call === 'create-vectorize')).toHaveLength(2);
+  });
+
+  it('does not adopt or delete a resource after an interrupted unrecorded create', async () => {
+    const transactionId = 'tx-interrupted-001';
+    const names = materializeResourceNames(MANIFEST, transactionId);
+    const provider = new FakeProvider({ preExisting: { d1: [{ kind: 'd1', name: names.d1.name, providerId: 'unknown-id' }] } });
+    const store = memoryStore();
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+    await store.save(recordMutation(ledger, { operation: 'create-d1', status: 'started', resource: { name: names.d1.name } }, '2026-08-14T12:00:01.000Z'));
+
+    await expect(provision(options(provider, store, transactionId))).rejects.toMatchObject({ code: 'uncertain_resource_ownership' });
+    expect(provider.calls.some((call) => call === 'delete-d1')).toBe(false);
+  });
+});
+
+describe('ownership-safe rollback', () => {
+  it('deletes only exact transaction-owned resources and is idempotent', async () => {
+    const provider = new FakeProvider();
+    const store = memoryStore();
+    const result = await provision(options(provider, store, 'tx-rollback-001'));
+    const once = await rollback({ ledger: result.ledger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+    const deleteCalls = provider.calls.filter((call) => typeof call === 'object' && call.operation.startsWith('delete-'));
+    const twice = await rollback({ ledger: once, provider, ledgerStore: store, clock: () => '2026-08-14T12:02:00.000Z' });
+
+    expect(once.rollback.state).toBe('rolled_back');
+    expect(deleteCalls).toHaveLength(2);
+    expect(twice.rollback.state).toBe('rolled_back');
+    expect(provider.calls.filter((call) => typeof call === 'object' && call.operation.startsWith('delete-'))).toHaveLength(2);
+  });
+
+  it('blocks rollback when the provider identifier no longer matches', async () => {
+    const transactionId = 'tx-rollback-002';
+    const names = materializeResourceNames(MANIFEST, transactionId);
+    const provider = new FakeProvider({ preExisting: { d1: [{ kind: 'd1', name: names.d1.name, providerId: 'different-id' }] } });
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+    ledger.created.d1 = { kind: 'd1', name: names.d1.name, providerId: 'owned-id', createdByTransaction: true };
+    const store = memoryStore();
+
+    const result = await rollback({ ledger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+    expect(result.rollback.state).toBe('blocked');
+    expect(result.rollback.actions).toEqual([expect.objectContaining({ resource: 'd1', state: 'ownership_mismatch' })]);
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'delete-d1')).toBe(false);
+  });
+});
