@@ -254,6 +254,14 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
     if (ledger.account.accountId !== identity.accountId || ledger.account.profile !== identity.profile) throw new ProvisioningError('account_context_changed', 'resume');
     if (canonicalJson(ledger.manifest) !== canonicalJson(normalizedManifest)) throw new ProvisioningError('manifest_changed', 'resume');
   }
+  try {
+    await computeArtifactDigest(sourceRoot, {
+      requiredPaths: [normalizedManifest.worker.entrypoint, normalizedManifest.migrations.schemaPath],
+      requiredDirectories: [normalizedManifest.migrations.directory],
+    });
+  } catch {
+    throw new ProvisioningError('source_digest_unavailable', 'source-digest');
+  }
   const effectiveTransactionId = ledger?.transactionId || transactionId;
   if (typeof effectiveTransactionId !== 'string' || effectiveTransactionId.length === 0) throw new ProvisioningError('transaction_id_required', 'transaction');
   const generatedNames = materializeResourceNames(normalizedManifest, effectiveTransactionId);

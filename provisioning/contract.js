@@ -6,6 +6,7 @@ export const CONTRACT_VERSION = 1;
 
 const FORBIDDEN_TERMS = ['telegram', 'workflow', 'brainqueryworkflow'];
 const CORE_PROFILE_MODULES = new Set(['core', 'semantic-search']);
+const DIGEST_IGNORED_DIRECTORIES = new Set(['.git', 'node_modules', '.wrangler', 'coverage']);
 const NAME_PATTERN = /^[a-z][a-z0-9-]{0,62}$/;
 const SECRET_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,127}$/;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
@@ -70,6 +71,22 @@ function assertRelativePath(value, field) {
   ) {
     throw new ContractError(`${field} must be a relative path`);
   }
+}
+
+function assertDigestCoveredPath(value, field, { directory = false } = {}) {
+  const segments = value.split('/');
+  const excluded = segments.some((segment, index) => {
+    const isDirectory = index < segments.length - 1 || (directory && index === segments.length - 1);
+    return (
+      (isDirectory && (DIGEST_IGNORED_DIRECTORIES.has(segment) || segment.startsWith('.meridian-phase5b-'))) ||
+      segment === '.env' ||
+      segment.startsWith('.env.') ||
+      segment.startsWith('.dev.vars') ||
+      segment.endsWith('.pem') ||
+      segment.endsWith('.key')
+    );
+  });
+  if (excluded) throw new ContractError(`${field} must name content included in the artifact digest`);
 }
 
 function assertNamePrefix(value, field) {
@@ -166,7 +183,9 @@ export function validateReleaseManifest(input) {
   const worker = requiredRecord(manifest, 'worker');
   assertExactKeys(worker, ['namePrefix', 'entrypoint', 'compatibilityDate', 'bindings', 'credentialSecretName'], 'worker');
   assertNamePrefix(requiredString(worker, 'namePrefix'), 'worker.namePrefix');
-  assertRelativePath(requiredString(worker, 'entrypoint'), 'worker.entrypoint');
+  const entrypoint = requiredString(worker, 'entrypoint');
+  assertRelativePath(entrypoint, 'worker.entrypoint');
+  assertDigestCoveredPath(entrypoint, 'worker.entrypoint');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(requiredString(worker, 'compatibilityDate'))) {
     throw new ContractError('worker.compatibilityDate must be YYYY-MM-DD');
   }
@@ -203,8 +222,12 @@ export function validateReleaseManifest(input) {
 
   const migrationPaths = requiredRecord(manifest, 'migrations');
   assertExactKeys(migrationPaths, ['schemaPath', 'directory'], 'migrations');
-  assertRelativePath(requiredString(migrationPaths, 'schemaPath'), 'migrations.schemaPath');
-  assertRelativePath(requiredString(migrationPaths, 'directory'), 'migrations.directory');
+  const schemaPath = requiredString(migrationPaths, 'schemaPath');
+  const migrationsDirectory = requiredString(migrationPaths, 'directory');
+  assertRelativePath(schemaPath, 'migrations.schemaPath');
+  assertRelativePath(migrationsDirectory, 'migrations.directory');
+  assertDigestCoveredPath(schemaPath, 'migrations.schemaPath');
+  assertDigestCoveredPath(migrationsDirectory, 'migrations.directory', { directory: true });
 
   const artifact = requiredRecord(manifest, 'artifact');
   assertExactKeys(artifact, ['sourceDigest', 'configDigest'], 'artifact');
