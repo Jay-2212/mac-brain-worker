@@ -15,6 +15,9 @@ const FORBIDDEN_KEYS = new Set([
   'privatekey',
   'apikey',
 ]);
+const VALIDATION_STATES = new Set(['not_started', 'running', 'passed', 'pending_acceptance']);
+const VALIDATION_CHECK_STATUSES = new Set(['passed', 'failed', 'pending', 'skipped', 'blocked']);
+const VALIDATION_CHECK_NAME_PATTERN = /^[a-z][a-z0-9_.:-]{0,95}$/i;
 
 function clone(value) {
   return structuredClone(value);
@@ -44,6 +47,30 @@ function assertIntegrity(ledger) {
 
 function nowIso(value = new Date()) {
   return value instanceof Date ? value.toISOString() : String(value);
+}
+
+export function normalizeValidationChecks(checks) {
+  if (!Array.isArray(checks)) throw new Error('validation checks must be an array');
+  return checks.map((check, index) => {
+    if (!check || typeof check !== 'object' || Array.isArray(check)) throw new Error(`ledger.validation.checks[${index}] is invalid`);
+    const unknownKeys = Object.keys(check).filter((key) => !['name', 'status', 'code'].includes(key));
+    if (unknownKeys.length > 0) throw new Error(`ledger.validation.checks[${index}] contains non-allowlisted field`);
+    if (typeof check.name !== 'string' || !VALIDATION_CHECK_NAME_PATTERN.test(check.name)) throw new Error(`ledger.validation.checks[${index}].name is invalid`);
+    if (typeof check.status !== 'string' || !VALIDATION_CHECK_STATUSES.has(check.status)) throw new Error(`ledger.validation.checks[${index}].status is invalid`);
+    const normalized = { name: check.name, status: check.status };
+    if (check.code !== undefined && (typeof check.code !== 'string' || !VALIDATION_CHECK_NAME_PATTERN.test(check.code))) {
+      throw new Error(`ledger.validation.checks[${index}].code is invalid`);
+    }
+    if (check.code !== undefined) normalized.code = check.code;
+    return normalized;
+  });
+}
+
+function assertValidationShape(ledger) {
+  const validation = ledger?.validation;
+  if (!validation || typeof validation !== 'object' || Array.isArray(validation)) throw new Error('ledger.validation must be an object');
+  if (typeof validation.state !== 'string' || !VALIDATION_STATES.has(validation.state)) throw new Error('ledger.validation.state is invalid');
+  normalizeValidationChecks(validation.checks);
 }
 
 function assertNonsecret(value, sensitiveValues = [], field = 'ledger') {
@@ -97,6 +124,7 @@ export function createLedger({ transactionId, manifest, account, inventory, now 
     failure: null,
     rollback: { state: 'not_started', actions: [] },
   });
+  assertValidationShape(ledger);
   assertNonsecret(ledger);
   return ledger;
 }
@@ -109,6 +137,7 @@ export function recordMutation(ledger, mutation, now = new Date()) {
   next.mutations.push({ ...clone(mutation), recordedAt: nowIso(now) });
   next.updatedAt = nowIso(now);
   const signed = withIntegrity(next);
+  assertValidationShape(signed);
   assertNonsecret(signed);
   return signed;
 }
@@ -118,6 +147,7 @@ export function updateLedger(ledger, patch, now = new Date()) {
   assertIntegrity(ledger);
   const next = { ...clone(ledger), ...clone(patch), updatedAt: nowIso(now) };
   const signed = withIntegrity(next);
+  assertValidationShape(signed);
   assertNonsecret(signed);
   return signed;
 }
@@ -147,6 +177,7 @@ export async function loadLedger(path) {
 }
 
 export function verifyLedgerIntegrity(ledger, sensitiveValues = []) {
+  assertValidationShape(ledger);
   assertNonsecret(ledger, sensitiveValues);
   assertIntegrity(ledger);
   return true;

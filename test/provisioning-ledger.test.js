@@ -7,6 +7,7 @@ import {
   loadLedger,
   persistLedger,
   recordMutation,
+  updateLedger,
 } from '../provisioning/ledger.js';
 import { withGeneratedBearerSecret, writeEphemeralSecretsFile } from '../provisioning/secrets.js';
 
@@ -99,6 +100,14 @@ describe('nonsecret transaction ledger', () => {
 
     await expect(loadLedger(path)).rejects.toThrow(/integrity/i);
     await rm(root, { recursive: true, force: true });
+  });
+
+  it('rejects validation checks that contain non-allowlisted detail fields', () => {
+    const ledger = createLedger({ transactionId: 'tx-ledger-validation', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY, now: '2026-08-14T12:00:00.000Z' });
+
+    expect(() => updateLedger(ledger, {
+      validation: { state: 'passed', checks: [{ name: 'auth-negative', status: 'passed', details: 'raw provider response' }] },
+    })).toThrow(/validation|detail/i);
   });
 });
 

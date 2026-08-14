@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { materializeResourceNames, renderBootstrapConfig, renderCandidateConfig } from './config.js';
 import { computeArtifactDigest } from './artifact.js';
 import { canonicalJson, createCandidate, validateReleaseManifest, verifyCandidate } from './contract.js';
-import { createLedger, recordMutation, updateLedger, verifyLedgerIntegrity } from './ledger.js';
+import { createLedger, normalizeValidationChecks, recordMutation, updateLedger, verifyLedgerIntegrity } from './ledger.js';
 import { withGeneratedBearerSecret } from './secrets.js';
 import { isWorkerVersionId } from './wrangler-provider.js';
 
@@ -65,6 +65,18 @@ function hasSucceededCreation(ledger, kind, resource) {
 
 function capabilityAvailable(capabilities, key) {
   return capabilities?.[key]?.available === true;
+}
+
+function expectedMigrationSet(manifest) {
+  return [manifest.migrations.schemaPath, manifest.migrations.directory];
+}
+
+function normalizeMigrationResult(result, manifest) {
+  const requested = expectedMigrationSet(manifest);
+  if (result?.state !== 'applied' || !Array.isArray(result.applied) || canonicalJson(result.applied) !== canonicalJson(requested)) {
+    throw new ProvisioningError('migration_result_invalid', 'migrations');
+  }
+  return { requested, applied: clone(result.applied), state: 'applied' };
 }
 
 function setMutation(ledger, operation, status, resource, clock, extra = {}) {
@@ -268,29 +280,16 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
   plan = materializedPlan(normalizedManifest, effectiveTransactionId, ledger);
 
   const rendered = renderCandidateConfig({ manifest: normalizedManifest, accountId: identity.accountId, resources: plan });
-  const candidate = ledger.candidate || createCandidate({
-    manifest: normalizedManifest,
-    transactionId: effectiveTransactionId,
-    accountId: identity.accountId,
-    resources: plan,
-    configDigest: rendered.digest,
-  });
-  verifyCandidate(candidate, {
-    accountId: identity.accountId,
-    transactionId: effectiveTransactionId,
-    sourceDigest: normalizedManifest.artifact.sourceDigest,
-    configDigest: rendered.digest,
-    resources: plan,
-  });
+  const existingCandidate = ledger.candidate || null;
   let runtimeConfigPath = typeof configPath === 'string' ? configPath : undefined;
   if (typeof configPath === 'function') {
-    const prepared = await configPath({ text: rendered.text, digest: rendered.digest, candidate });
+    const prepared = await configPath({ text: rendered.text, digest: rendered.digest, candidate: existingCandidate });
     runtimeConfigPath = typeof prepared === 'string' ? prepared : prepared?.path;
     if (typeof runtimeConfigPath !== 'string' || runtimeConfigPath.length === 0) throw new ProvisioningError('config_path_required', 'prepare-config');
   }
   if (typeof runtimeConfigPath !== 'string' || runtimeConfigPath.length === 0) throw new ProvisioningError('config_path_required', 'prepare-config');
   await verifyRuntimeConfig(runtimeConfigPath, rendered);
-  ledger = updateLedger(ledger, { candidate, config: { digest: rendered.digest }, state: 'provisioning' }, now(clock));
+  ledger = updateLedger(ledger, { config: { digest: rendered.digest }, state: 'provisioning' }, now(clock));
   await save(ledgerStore, ledger);
 
   if (ledger.migrations.state === 'in_progress' && provider.migrationRetrySafe !== true) {
@@ -345,13 +344,8 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
     } catch (error) {
       throw operationError(error, 'migrations');
     }
-    ledger = updateLedger(ledger, {
-      migrations: {
-        requested: [normalizedManifest.migrations.schemaPath, normalizedManifest.migrations.directory],
-        applied: Array.isArray(migrationResult?.applied) ? clone(migrationResult.applied) : [],
-        state: 'applied',
-      },
-    }, now(clock));
+    const migrations = normalizeMigrationResult(migrationResult, normalizedManifest);
+    ledger = updateLedger(ledger, { migrations }, now(clock));
     ledger = setMutation(ledger, 'migrations', 'succeeded', { databaseName: plan.d1.name }, clock);
     await save(ledgerStore, ledger);
   }
@@ -367,7 +361,7 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
           workerName: plan.worker.name,
           configPath: runtimeConfigPath,
           secretFilePath: secretTransfer?.secretFilePath,
-          message: `Meridian candidate ${candidate.artifact.candidateDigest}`,
+          message: `Meridian candidate config ${rendered.digest}`,
         });
       } catch (error) {
         throw operationError(error, 'upload');
@@ -386,7 +380,7 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
       ledger = setMutation(ledger, 'deploy-candidate', 'started', { workerName: plan.worker.name, versionId: ledger.deployment.versionId }, clock);
       await save(ledgerStore, ledger);
       try {
-        await provider.deployCandidate({ workerName: plan.worker.name, versionId: ledger.deployment.versionId, configPath: runtimeConfigPath, message: `Meridian candidate ${candidate.artifact.candidateDigest}` });
+        await provider.deployCandidate({ workerName: plan.worker.name, versionId: ledger.deployment.versionId, configPath: runtimeConfigPath, message: `Meridian candidate config ${rendered.digest}` });
       } catch (error) {
         throw operationError(error, 'deploy');
       }
@@ -403,11 +397,35 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
     throw operationError(error, 'inspect-candidate');
   }
   if (observed?.versionId !== ledger.deployment.versionId) throw new ProvisioningError('candidate_identity_mismatch', 'inspect-candidate');
+  const deployment = { workerName: plan.worker.name, versionId: ledger.deployment.versionId };
+  const candidate = existingCandidate || createCandidate({
+    manifest: normalizedManifest,
+    transactionId: effectiveTransactionId,
+    accountId: identity.accountId,
+    resources: plan,
+    configDigest: rendered.digest,
+    deployment,
+  });
+  verifyCandidate(candidate, {
+    accountId: identity.accountId,
+    transactionId: effectiveTransactionId,
+    sourceDigest: normalizedManifest.artifact.sourceDigest,
+    configDigest: rendered.digest,
+    resources: plan,
+    deployment,
+  });
+  ledger = updateLedger(ledger, { candidate, config: { digest: rendered.digest } }, now(clock));
+  await save(ledgerStore, ledger);
   if (typeof validationRunner === 'function') {
     ledger = updateLedger(ledger, { validation: { state: 'running', checks: [] } }, now(clock));
     await save(ledgerStore, ledger);
     const validation = await validationRunner({ candidate, deployment: ledger.deployment, observed });
-    const checks = Array.isArray(validation?.checks) ? clone(validation.checks) : [];
+    let checks;
+    try {
+      checks = normalizeValidationChecks(validation?.checks ?? []);
+    } catch {
+      throw new ProvisioningError('validation_result_invalid', 'validation');
+    }
     const validationState = validation?.complete === true ? 'passed' : 'pending_acceptance';
     ledger = updateLedger(ledger, { validation: { state: validationState, checks } }, now(clock));
     ledger = updateLedger(ledger, { state: validationState === 'passed' ? 'validated' : 'candidate_deployed' }, now(clock));

@@ -31,13 +31,13 @@
 - `validateReleaseManifest(input) -> normalizedManifest`
 - `canonicalJson(value) -> string`
 - `sha256Text(value) -> 'sha256:<64 lowercase hex>'`
-- `createCandidate({ manifest, transactionId, accountId, resources, configDigest }) -> candidate`
+- `createCandidate({ manifest, transactionId, accountId, resources, configDigest, deployment }) -> candidate`
 - `verifyCandidate(candidate, expected) -> { ok: true, candidateDigest }`
 
 - [ ] **Step 1: Write failing manifest tests** for required release/API/schema/profile/AI/compatibility/digest fields, relative paths, legal resource prefixes, and rejection of Telegram/Workflow names or bindings.
 - [ ] **Step 2: Run `npm test -- test/provisioning-contract.test.js`** and confirm failure is caused by missing manifest/candidate exports.
 - [ ] **Step 3: Implement strict normalization and canonical hashing** with no dependencies. Sort object keys for digests, reject absolute paths and forbidden modules, require Vectorize dimensions to equal the declared AI vector dimensions, and keep account/resource IDs out of the reusable input manifest.
-- [ ] **Step 4: Add failing candidate tamper tests**, then implement candidate construction and verification over canonical JSON excluding only the candidate digest field.
+- [ ] **Step 4: Add failing candidate tamper tests**, then implement candidate construction and verification over canonical JSON excluding only the candidate digest field; require the exact deployed Worker name/version binding.
 - [ ] **Step 5: Run the focused test file and the existing 53-test suite.**
 - [ ] **Step 6: Commit** `feat: add versioned Meridian release contract`.
 
@@ -86,7 +86,7 @@
 - `provider.inspectCandidate({ workerName, versionId })`
 - Optional atomic cleanup hooks: `provider.deleteD1ByProviderId(...)`, `provider.deleteVectorizeByProviderId(...)`; the pinned Wrangler adapter intentionally provides neither because its CLI delete commands accept names only.
 
-The provisioner verifies the bootstrap config before early provider calls, cross-checks resumed candidate resources including immutable Vectorize attributes, accepts only UUID-form Worker versions, and fails closed on uncertain migrations unless the provider attests durable retry safety.
+The provisioner verifies the bootstrap config before early provider calls, cross-checks resumed candidate resources including immutable Vectorize attributes, accepts only UUID-form Worker versions, requires the provider to attest the exact requested migration set as applied, and fails closed on uncertain migrations unless the provider attests durable retry safety.
 
 - [ ] **Step 1: Write failing config/provider tests** for exact binding identifiers, account pinning, absence of Workflow/Telegram entries, unique-name materialization, ephemeral secrets-file transfer, noninteractive create/delete/migration flags, immutable upload/deploy commands, and safe errors without provider raw bodies.
 - [ ] **Step 2: Run the focused tests** and confirm they fail before implementation.
@@ -108,7 +108,7 @@ The provisioner verifies the bootstrap config before early provider calls, cross
 
 - [ ] **Step 1: Write failing clean-flow tests** for capability inspection, pre-existing snapshot, D1 then Vectorize creation, one-shot secret sink, ordered migrations, immutable deployment, validation recording, and nonsecret result.
 - [ ] **Step 2: Run the focused tests** and confirm the missing orchestrator behavior.
-- [ ] **Step 3: Implement the happy path** with a persisted ledger transition after every external mutation and a materialized candidate before upload.
+- [ ] **Step 3: Implement the happy path** with a persisted ledger transition after every external mutation, a resource-bound config before upload, and a final candidate bound to the exact deployed Worker version after inspection.
 - [ ] **Step 4: Write failure-injection tests** for D1, Vectorize, secret, migration, and deployment failures; add collision and interrupted-create tests.
 - [ ] **Step 5: Implement fail-closed collision/retry semantics**. A recorded resource resumes by exact ID; an unrecorded exact-name resource after an interrupted create is uncertain and blocks rather than being adopted or deleted.
 - [ ] **Step 6: Write rollback tests** for pre-existing resources, similar names, owned resources, repeated rollback, and partial rollback failure.
