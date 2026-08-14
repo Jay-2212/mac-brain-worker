@@ -278,6 +278,8 @@ export function verifyCandidate(candidate, expected = {}) {
     throw new ContractError('candidate kind or version is invalid');
   }
   validateReleaseManifest(candidate.manifest);
+  if (typeof candidate.transactionId !== 'string' || candidate.transactionId.length === 0) throw new ContractError('candidate transaction ID is invalid');
+  if (expected.transactionId && candidate.transactionId !== expected.transactionId) throw new ContractError('candidate transaction ID does not match expected transaction');
   if (typeof candidate.accountId !== 'string' || !/^[0-9a-f]{32}$/i.test(candidate.accountId)) {
     throw new ContractError('candidate account ID is invalid');
   }

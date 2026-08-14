@@ -8,7 +8,7 @@ Status: approved by the Phase 5B task specification; implementation is limited t
 
 Use the repository-pinned Wrangler helper (`wrangler@4.120.0`) as a subprocess through the named `meridian` OAuth profile. The profile is selected outside the repository and remains Wrangler's concern; the provisioner never reads, writes, prints, or persists a Cloudflare API token. The CLI requires an explicit expected account ID, the profile identity is checked against it, and the generated bootstrap/candidate configs carry that same `account_id` before any mutation.
 
-Wrangler is the smallest maintainable mechanism for this repository because it already owns the supported D1, Vectorize, Workers AI, secret, migration, and Workers version operations. The adapter is injected behind a narrow interface, so deterministic tests do not need Cloudflare access and a future provider implementation can be substituted without changing transaction semantics.
+Wrangler is the smallest maintainable mechanism for this repository because it already owns the supported D1, Vectorize, Workers AI, secret, migration, and Workers version operations. The adapter is injected behind a narrow interface, so deterministic tests do not need Cloudflare access and a future provider implementation can be substituted without changing transaction semantics. Current Wrangler has no create-only Worker-name reservation command; therefore the pinned adapter intentionally exposes no `reserveWorker` hook, and a live `--provision` call fails closed before D1/Vectorize mutation until an API/provider implementation supplies an atomic reservation plus upload contract.
 
 The deployment path uses `wrangler versions upload --secrets-file <ephemeral-private-file>` followed by `wrangler versions deploy <version>@100`, which keeps secret attachment, upload, and promotion tied to the exact immutable version identifier. Version IDs are accepted only in the provider's UUID form; the post-deploy view is issued against the exact Worker name and must return the requested version ID, and any Worker name included in the response must match. Current Wrangler documents `secret put` as an immediate version creation and deployment, so Phase 5B does not use it. The provisioner does not create a stable tag, stable release, or public production claim.
 
@@ -83,7 +83,7 @@ read-only account/capability check
         |
 inventory + ledger pre-existing snapshot
         |
-unique names -> D1 create intent/result -> Vectorize create intent/result
+unique names -> atomic Worker reservation -> D1 create intent/result -> Vectorize create intent/result
         |
 materialize bindings/config + candidate digest
         |
@@ -96,7 +96,7 @@ diagnostics/version + auth-negative + injected safe validation
 nonsecret ledger/result
 ```
 
-Failures leave a resumable failed ledger. Explicit rollback is a separate operation with ownership checks. No phase provisions Telegram or Workflow resources.
+Failures leave a resumable failed ledger. Explicit rollback is a separate operation with ownership checks. No phase provisions Telegram or Workflow resources. The pinned Wrangler adapter can inspect and dry-run but intentionally cannot pass the atomic Worker reservation gate for live provisioning.
 
 ## Verification strategy
 

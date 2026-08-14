@@ -235,6 +235,18 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
   checkCollisions({ inventory, plan, ledger });
   let secretTransfer = null;
 
+  if (typeof provider.reserveWorker !== 'function') throw new ProvisioningError('worker_reservation_unsupported', 'reserve-worker');
+  const workerResult = await createResource({
+    kind: 'worker', ledger, plan, inventory, provider, store: ledgerStore, clock,
+    operation: 'reserve-worker', create: () => provider.reserveWorker({
+      workerName: plan.worker.name,
+      transactionId: effectiveTransactionId,
+      configPath: runtimeBootstrapConfigPath,
+    }),
+  });
+  ledger = workerResult.ledger;
+  plan = materializedPlan(normalizedManifest, effectiveTransactionId, ledger);
+
   const d1Result = await createResource({
     kind: 'd1', ledger, plan, inventory, provider, store: ledgerStore, clock,
     operation: 'create-d1', create: () => provider.createD1({ name: plan.d1.name, binding: normalizedManifest.worker.bindings.d1, configPath: runtimeBootstrapConfigPath }),
@@ -265,6 +277,7 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
   });
   verifyCandidate(candidate, {
     accountId: identity.accountId,
+    transactionId: effectiveTransactionId,
     sourceDigest: normalizedManifest.artifact.sourceDigest,
     configDigest: rendered.digest,
     resources: plan,

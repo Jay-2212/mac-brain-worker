@@ -44,7 +44,7 @@ function clone(value) {
 }
 
 class FakeProvider {
-  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true, migrationRetrySafe = false, deleteNoOp = false, deleteReplacement = null } = {}) {
+  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true, atomicWorkerReservation = true, migrationRetrySafe = false, deleteNoOp = false, deleteReplacement = null } = {}) {
     this.failAt = failAt;
     this.vectorizeAttributesDrift = vectorizeAttributesDrift;
     this.migrationRetrySafe = migrationRetrySafe;
@@ -61,6 +61,7 @@ class FakeProvider {
       this.deleteD1ByProviderId = undefined;
       this.deleteVectorizeByProviderId = undefined;
     }
+    if (!atomicWorkerReservation) this.reserveWorker = undefined;
   }
 
   maybeFail(operation) {
@@ -95,6 +96,16 @@ class FakeProvider {
       d1: clone(this.resources.d1),
       vectorize: clone(this.resources.vectorize),
     };
+  }
+
+  async reserveWorker({ workerName, configPath }) {
+    this.calls.push('reserve-worker');
+    this.configPaths.push({ operation: 'reserve-worker', configPath });
+    this.maybeFail('reserve-worker');
+    if (this.resources.worker) throw new Error('worker name already exists');
+    const resource = { kind: 'worker', name: workerName, providerId: workerName };
+    this.resources.worker = clone(resource);
+    return resource;
   }
 
   async createD1({ name, configPath }) {
@@ -215,9 +226,20 @@ describe('transactional provisioning', () => {
     expect(result.ledger.secret).toEqual({ name: 'MERIDIAN_CORE_TOKEN', state: 'stored' });
     expect(JSON.stringify(result)).not.toMatch(/secret-value|document contents/);
     expect(provider.calls.map((call) => typeof call === 'string' ? call : call.operation)).toEqual([
-      'identify', 'capabilities', 'inventory', 'create-d1', 'create-vectorize', 'stage-secret', 'migrations', 'upload', 'deploy', 'inspect-candidate',
+      'identify', 'capabilities', 'inventory', 'reserve-worker', 'create-d1', 'create-vectorize', 'stage-secret', 'migrations', 'upload', 'deploy', 'inspect-candidate',
     ]);
     expect(provider.calls.find((call) => typeof call === 'object' && call.operation === 'upload').secretFilePath).toBe('ephemeral-secret-file.json');
+  });
+
+  it('fails closed before any Cloudflare resource mutation without atomic Worker reservation', async () => {
+    const provider = new FakeProvider({ atomicWorkerReservation: false });
+    const store = memoryStore();
+
+    await expect(provision(options(provider, store, 'tx-no-worker-reservation'))).rejects.toMatchObject({ code: 'worker_reservation_unsupported' });
+    expect(provider.calls).toEqual(['identify', 'capabilities', 'inventory']);
+    expect(provider.resources.d1).toHaveLength(0);
+    expect(provider.resources.vectorize).toHaveLength(0);
+    expect(provider.resources.worker).toBeNull();
   });
 
   it('uses one account-pinned bootstrap config for capability, inventory, and resource creation', async () => {

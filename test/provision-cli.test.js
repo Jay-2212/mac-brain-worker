@@ -19,10 +19,17 @@ describe('Phase 5B provisioning CLI', () => {
 
   it('rejects provisioning and rollback without explicit mutation authority', async () => {
     await expect(execFileAsync(process.execPath, [script, '--provision', '--manifest', 'missing.json'], { cwd: process.cwd() })).rejects.toMatchObject({
-      stderr: expect.stringMatching(/allow-live-mutation/i),
+      stderr: expect.stringMatching(/mutation_authority_required/i),
     });
     await expect(execFileAsync(process.execPath, [script, '--rollback', 'missing.json'], { cwd: process.cwd() })).rejects.toMatchObject({
-      stderr: expect.stringMatching(/allow-live-mutation/i),
+      stderr: expect.stringMatching(/mutation_authority_required/i),
+    });
+  });
+
+  it('redacts filesystem details from CLI failures', async () => {
+    const missingRoot = '/tmp/meridian-phase5b-no-such-artifact-root';
+    await expect(execFileAsync(process.execPath, [script, '--artifact-digest', '--source-root', missingRoot], { cwd: process.cwd() })).rejects.toMatchObject({
+      stderr: expect.stringMatching(/^ENOENT\n$/),
     });
   });
 });
