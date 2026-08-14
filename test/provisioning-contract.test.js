@@ -125,6 +125,10 @@ describe('Phase 5B release contract', () => {
         vectorize: { name: 'meridian-index-tx-contract-001', providerId: 'meridian-index-tx-contract-001', dimensions: 768, metric: 'cosine' },
       },
       configDigest: `sha256:${'b'.repeat(64)}`,
+      deployment: {
+        workerName: 'meridian-core-tx-contract-001',
+        versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee',
+      },
     });
 
     expect(verifyCandidate(candidate, {
@@ -133,9 +137,18 @@ describe('Phase 5B release contract', () => {
       sourceDigest: DIGEST,
       configDigest: `sha256:${'b'.repeat(64)}`,
       resources: candidate.resources,
+      deployment: candidate.deployment,
     }).ok).toBe(true);
 
+    expect(candidate.deployment).toEqual({
+      workerName: 'meridian-core-tx-contract-001',
+      versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee',
+    });
+
     expect(() => verifyCandidate(candidate, { transactionId: 'tx-other-001' })).toThrow(/transaction/i);
+    expect(() => verifyCandidate(candidate, {
+      deployment: { workerName: candidate.deployment.workerName, versionId: 'eeeeeeee-1234-5678-9abc-dddddddddddd' },
+    })).toThrow(/deployment|version/i);
 
     const changedResources = structuredClone(candidate.resources);
     changedResources.vectorize.metric = 'euclidean';
@@ -148,5 +161,13 @@ describe('Phase 5B release contract', () => {
       sourceDigest: DIGEST,
       configDigest: `sha256:${'b'.repeat(64)}`,
     })).toThrow(/digest|provider/i);
+
+    expect(() => createCandidate({
+      manifest: validManifest(),
+      transactionId: 'tx-contract-without-version',
+      accountId: ACCOUNT_ID,
+      resources: candidate.resources,
+      configDigest: `sha256:${'b'.repeat(64)}`,
+    })).toThrow(/deployment|version/i);
   });
 });

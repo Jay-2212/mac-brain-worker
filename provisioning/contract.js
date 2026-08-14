@@ -9,6 +9,7 @@ const CORE_PROFILE_MODULES = new Set(['core', 'semantic-search']);
 const NAME_PATTERN = /^[a-z][a-z0-9-]{0,62}$/;
 const SECRET_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,127}$/;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+const WORKER_VERSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export class ContractError extends Error {
   constructor(message) {
@@ -241,6 +242,17 @@ function assertResource(resource, field) {
   requiredString(resource, 'providerId');
 }
 
+function assertDeployment(deployment, field = 'deployment') {
+  if (!isRecord(deployment)) throw new ContractError(`${field} must be an object`);
+  assertExactKeys(deployment, ['workerName', 'versionId'], field);
+  if (typeof deployment.workerName !== 'string' || !NAME_PATTERN.test(deployment.workerName)) {
+    throw new ContractError(`${field}.workerName must be a legal Cloudflare Worker name`);
+  }
+  if (typeof deployment.versionId !== 'string' || !WORKER_VERSION_ID_PATTERN.test(deployment.versionId)) {
+    throw new ContractError(`${field}.versionId must be a provider Worker version ID`);
+  }
+}
+
 function candidatePayload(candidate) {
   return {
     ...candidate,
@@ -248,13 +260,14 @@ function candidatePayload(candidate) {
   };
 }
 
-export function createCandidate({ manifest, transactionId, accountId, resources, configDigest }) {
+export function createCandidate({ manifest, transactionId, accountId, resources, configDigest, deployment }) {
   const normalizedManifest = validateReleaseManifest(manifest);
   if (typeof transactionId !== 'string' || transactionId.length === 0) throw new ContractError('transactionId is required');
   if (typeof accountId !== 'string' || !/^[0-9a-f]{32}$/i.test(accountId)) throw new ContractError('accountId must be a 32-character provider account ID');
   assertDigest(configDigest, 'configDigest');
   if (!isRecord(resources)) throw new ContractError('resources must be an object');
   for (const key of ['worker', 'd1', 'vectorize']) assertResource(resources[key], `resources.${key}`);
+  assertDeployment(deployment);
 
   const candidate = {
     kind: CANDIDATE_KIND,
@@ -263,6 +276,7 @@ export function createCandidate({ manifest, transactionId, accountId, resources,
     accountId,
     manifest: normalizedManifest,
     resources: clone(resources),
+    deployment: clone(deployment),
     artifact: {
       sourceDigest: normalizedManifest.artifact.sourceDigest,
       configDigest,
@@ -284,12 +298,19 @@ export function verifyCandidate(candidate, expected = {}) {
     throw new ContractError('candidate account ID is invalid');
   }
   for (const key of ['worker', 'd1', 'vectorize']) assertResource(candidate.resources?.[key], `candidate.resources.${key}`);
+  assertDeployment(candidate.deployment);
   assertDigest(candidate.artifact?.sourceDigest, 'candidate.artifact.sourceDigest');
   assertDigest(candidate.artifact?.configDigest, 'candidate.artifact.configDigest');
   assertDigest(candidate.artifact?.candidateDigest, 'candidate.artifact.candidateDigest');
   if (expected.accountId && candidate.accountId !== expected.accountId) throw new ContractError('candidate account ID does not match expected account');
   if (expected.sourceDigest && candidate.artifact.sourceDigest !== expected.sourceDigest) throw new ContractError('candidate source digest does not match expected digest');
   if (expected.configDigest && candidate.artifact.configDigest !== expected.configDigest) throw new ContractError('candidate config digest does not match expected digest');
+  if (expected.deployment) {
+    assertDeployment(expected.deployment, 'expected.deployment');
+    if (candidate.deployment.workerName !== expected.deployment.workerName || candidate.deployment.versionId !== expected.deployment.versionId) {
+      throw new ContractError('candidate deployment does not match expected deployment');
+    }
+  }
   if (expected.resources) {
     for (const key of ['worker', 'd1', 'vectorize']) {
       const expectedResource = expected.resources[key];

@@ -245,7 +245,7 @@ export function createWranglerProvider({ runner = createProcessRunner(), profile
     async applyMigrations({ databaseName, schemaPath, configPath } = {}) {
       await invoke('d1 schema apply', ['d1', 'execute', databaseName, '--remote', '--file', schemaPath], { configPath });
       await invoke('d1 migrations apply', ['d1', 'migrations', 'apply', databaseName, '--remote'], { configPath });
-      return { state: 'applied' };
+      return { state: 'applied', applied: [schemaPath, 'migrations'] };
     },
 
     async uploadCandidate({ workerName, configPath, message, secretFilePath } = {}) {

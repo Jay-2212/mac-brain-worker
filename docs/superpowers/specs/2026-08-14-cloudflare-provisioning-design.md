@@ -45,7 +45,7 @@ The provisioner consumes a `meridian-release-manifest` and does not inspect Core
 
 The manifest accepts only the explicit Core module set (`core` and `semantic-search`) and rejects Telegram and Workflow modules/bindings. The source/artifact digest also rejects forbidden Core-scope markers in file names or contents, so the existing Telegram/Workflow repository tree cannot be passed as a Phase 5B artifact by digest alone. It does not name or require a Telegram bot, webhook, authorized user, Workflow class, or Workflow binding. Phase 5A/integration may provide a different secret name, entrypoint, schema, and compatibility values without changing the transaction or provider APIs.
 
-The materialized candidate adds transaction-specific resource names, exact provider IDs, the generated Wrangler config digest, the deployed Worker version ID, and a candidate digest. The candidate is verified from a canonical JSON representation against the current ledger resource IDs and immutable attributes before reuse and after deployment. Every provisioning caller must provide an explicit source/artifact root; the provisioner recomputes the deterministic `meridian-artifact-v1` tree digest before any mutation, while the CLI additionally exposes the digest command. Generated directories and dotenv/private-key files are excluded. Before capability reads, inventory, or resource creation, the provisioner writes an ephemeral bootstrap config containing the verified account ID and candidate Worker identity and passes it to every early Wrangler command. After provider IDs exist, it writes a separate runtime config and reads it back, comparing it canonically with the account/resource-bound config that was hashed. Local absolute paths are used only transiently by the subprocess adapter; they are not written to the candidate, ledger, or provider-facing release metadata.
+The materialized candidate adds transaction-specific resource names, exact provider IDs, the generated Wrangler config digest, the exact deployed Worker name/version binding, and a candidate digest. The final candidate is constructed only after immutable upload, exact-version deployment, and post-deploy identity inspection; it is verified from a canonical JSON representation against the current ledger resource IDs, immutable attributes, and deployment identity. Every provisioning caller must provide an explicit source/artifact root; the provisioner recomputes the deterministic `meridian-artifact-v1` tree digest before any mutation, while the CLI additionally exposes the digest command. Generated directories and dotenv/private-key files are excluded. Before capability reads, inventory, or resource creation, the provisioner writes an ephemeral bootstrap config containing the verified account ID and candidate Worker identity and passes it to every early Wrangler command. After provider IDs exist, it writes a separate runtime config and reads it back, comparing it canonically with the account/resource-bound config that was hashed. Local absolute paths are used only transiently by the subprocess adapter; they are not written to the candidate, ledger, or provider-facing release metadata.
 
 ## Transaction and ownership model
 
@@ -66,6 +66,8 @@ secret metadata only (name and lifecycle status, never a value)
 tamper-evident integrity digest over all ledger fields except that digest
 ```
 
+Migration completion is accepted only when the provider returns `state: "applied"` and the exact requested schema path plus migration directory descriptor. Validation checks persist through an allowlist containing only bounded `name`, `status`, and optional `code` fields; raw messages, details, errors, and provider bodies are rejected.
+
 Resource creation is a two-phase ledger operation: persist a create intent before the provider call, then persist the returned provider ID and exact attributes before proceeding. If a process is interrupted after the provider call but before the result is recorded, retry fails closed when it sees an unproven exact-name resource; it does not claim ownership or delete it. A retry is allowed to resume resources whose provider IDs were durably recorded. Resume also requires byte-for-byte canonical equality of the normalized release manifest, not only matching release and source-digest fields.
 
 Rollback verifies the ledger integrity digest, re-checks account context, re-inventories every resource, requires a matching succeeded create mutation, and requires the exact recorded provider ID plus immutable attributes. It also blocks any resource name present in the original pre-existing snapshot. Automatic deletion requires the provider to expose an atomic provider-ID delete operation and a post-delete inventory proof; the pinned Wrangler commands accept names rather than IDs, so this adapter exposes no automatic delete method and rollback records `delete_unsupported` without mutating a resource. A future provider/API adapter may implement the exact-ID delete contract, after which the same post-delete absence check remains required. A no-op or unverified delete response records `delete_unverified` and blocks completion. It will only delete a resource whose ledger record says `createdByTransaction: true`. Pre-existing resources, same-name collisions, uncertain interrupted creates, and similar-name resources are preserved. Repeated rollback is a no-op for already absent owned resources and records the result. Worker cleanup is opt-in because uploaded Worker versions are immutable and deleting a Worker is a separate destructive action; the default rollback removes only transaction-owned D1 and Vectorize resources when an atomic provider is available.
@@ -85,13 +87,15 @@ inventory + ledger pre-existing snapshot
         |
 unique names -> atomic Worker reservation -> D1 create intent/result -> Vectorize create intent/result
         |
-materialize bindings/config + candidate digest
+materialize bindings/config + config digest
         |
 one-shot Core secret sink -> ephemeral secrets file -> ordered schema/migrations
         |
 upload immutable Worker version with secret -> deploy exact version
         |
 diagnostics/version + auth-negative + injected safe validation
+        |
+final candidate bound to exact Worker version
         |
 nonsecret ledger/result
 ```

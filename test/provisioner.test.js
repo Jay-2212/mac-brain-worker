@@ -44,10 +44,12 @@ function clone(value) {
 }
 
 class FakeProvider {
-  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true, atomicWorkerReservation = true, migrationRetrySafe = false, deleteNoOp = false, deleteReplacement = null } = {}) {
+  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true, atomicWorkerReservation = true, migrationRetrySafe = false, migrationState = 'applied', migrationApplied = null, deleteNoOp = false, deleteReplacement = null } = {}) {
     this.failAt = failAt;
     this.vectorizeAttributesDrift = vectorizeAttributesDrift;
     this.migrationRetrySafe = migrationRetrySafe;
+    this.migrationState = migrationState;
+    this.migrationApplied = migrationApplied;
     this.deleteNoOp = deleteNoOp;
     this.deleteReplacement = deleteReplacement;
     this.calls = [];
@@ -136,7 +138,7 @@ class FakeProvider {
     this.calls.push('migrations');
     this.configPaths.push({ operation: 'migrations', configPath });
     this.maybeFail('migration');
-    return { state: 'applied', applied: ['schema.sql', '0001_add_indexes.sql'] };
+    return { state: this.migrationState, applied: this.migrationApplied || ['schema.sql', 'migrations'] };
   }
 
   async uploadCandidate({ workerName, secretFilePath, configPath }) {
@@ -221,6 +223,11 @@ describe('transactional provisioning', () => {
     const result = await provision(options(provider, store));
 
     expect(result.ledger.state).toBe('validated');
+    expect(result.candidate.deployment).toEqual({
+      workerName: result.ledger.created.worker.name,
+      versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee',
+    });
+    expect(result.ledger.candidate).toEqual(result.candidate);
     expect(result.ledger.created.d1.createdByTransaction).toBe(true);
     expect(result.ledger.created.vectorize.createdByTransaction).toBe(true);
     expect(result.ledger.secret).toEqual({ name: 'MERIDIAN_CORE_TOKEN', state: 'stored' });
@@ -375,6 +382,26 @@ describe('transactional provisioning', () => {
     await expect(provision(options(provider, store, 'tx-uncertain-migration-001'))).rejects.toMatchObject({ code: 'uncertain_migration_state' });
     expect(provider.calls.filter((call) => call === 'migrations')).toHaveLength(1);
     expect(provider.calls.filter((call) => typeof call === 'object' && call.operation === 'stage-secret')).toHaveLength(1);
+  });
+
+  it('fails closed when the migration provider does not attest the exact applied set', async () => {
+    const provider = new FakeProvider({ migrationState: 'uncertain' });
+    const store = memoryStore();
+
+    await expect(provision(options(provider, store, 'tx-invalid-migration-result-001'))).rejects.toMatchObject({ code: 'migration_result_invalid' });
+    expect(provider.calls).not.toContain('upload');
+    expect(store.get().migrations.state).toBe('in_progress');
+  });
+
+  it('does not persist arbitrary validation details in the ledger', async () => {
+    const provider = new FakeProvider();
+    const store = memoryStore();
+
+    await expect(provision(options(provider, store, 'tx-unsafe-validation-001', {
+      validationRunner: async () => ({ complete: true, checks: [{ name: 'auth-negative', status: 'passed', details: 'secret-value' }] }),
+    }))).rejects.toMatchObject({ code: 'validation_result_invalid' });
+    expect(JSON.stringify(store.get())).not.toContain('secret-value');
+    expect(JSON.stringify(store.get())).not.toContain('details');
   });
 
   it('does not adopt or delete a resource after an interrupted unrecorded create', async () => {
