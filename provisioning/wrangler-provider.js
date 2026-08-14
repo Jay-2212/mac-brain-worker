@@ -17,37 +17,39 @@ function cells(line) {
   return line.split('│').slice(1, -1).map((cell) => cell.trim());
 }
 
-function tableRows(text, requiredHeaders) {
+function tableRows(text, requiredHeaders, operation = 'provider table') {
   const lines = String(text || '').split(/\r?\n/).filter((line) => line.includes('│'));
   const headerIndex = lines.findIndex((line) => {
     const header = cells(line).map((value) => value.toLowerCase());
     return requiredHeaders.every((name) => header.includes(name));
   });
-  if (headerIndex < 0) return [];
+  if (headerIndex < 0) throw new ProviderCommandError(`${operation} response parsing`, 0);
   const headers = cells(lines[headerIndex]).map((value) => value.toLowerCase());
   const indexes = Object.fromEntries(requiredHeaders.map((header) => [header, headers.indexOf(header)]));
   const rows = [];
   for (const line of lines.slice(headerIndex + 1)) {
     if (/[─┬┼┴┌┐└┘]/.test(line)) continue;
     const row = cells(line);
-    if (row.length < headers.length) continue;
+    if (row.length !== headers.length) throw new ProviderCommandError(`${operation} response parsing`, 0);
     const values = Object.fromEntries(requiredHeaders.map((header) => [header, row[indexes[header]] || '']));
-    if (requiredHeaders.every((header) => values[header])) rows.push(values);
+    if (!requiredHeaders.every((header) => values[header])) throw new ProviderCommandError(`${operation} response parsing`, 0);
+    rows.push(values);
   }
   return rows;
 }
 
 export function parseD1List(text) {
-  return tableRows(text, ['uuid', 'name']).map(({ uuid, name }) => ({ providerId: uuid, name }));
+  return tableRows(text, ['uuid', 'name'], 'd1 list').map(({ uuid, name }) => ({ providerId: uuid, name }));
 }
 
 export function parseVectorizeList(text) {
-  return tableRows(text, ['name', 'dimensions', 'metric']).map(({ name, dimensions, metric }) => ({
-    providerId: name,
-    name,
-    dimensions: Number.parseInt(dimensions, 10),
-    metric,
-  }));
+  return tableRows(text, ['name', 'dimensions', 'metric'], 'vectorize list').map(({ name, dimensions, metric }) => {
+    const parsedDimensions = Number.parseInt(dimensions, 10);
+    if (!Number.isInteger(parsedDimensions) || parsedDimensions < 1 || !['cosine', 'euclidean', 'dot-product'].includes(metric)) {
+      throw new ProviderCommandError('vectorize list response parsing', 0);
+    }
+    return { providerId: name, name, dimensions: parsedDimensions, metric };
+  });
 }
 
 function parseJson(text, operation) {
@@ -108,7 +110,7 @@ function safeEnvironment(env) {
 
 function assertAuthProfileBinding(output, profile, authDirectory) {
   if (!profile || !authDirectory) throw new ProviderCommandError('auth profile binding', 0);
-  const row = tableRows(output, ['profile', 'bound directories']).find(({ profile: name }) => name === profile);
+  const row = tableRows(output, ['profile', 'bound directories'], 'auth list').find(({ profile: name }) => name === profile);
   const expectedDirectory = resolve(authDirectory);
   const directories = String(row?.['bound directories'] || '').split(/,\s*/).map((value) => value.trim()).filter(Boolean);
   if (!directories.some((directory) => directory === expectedDirectory)) throw new ProviderCommandError('auth profile binding', 0);
