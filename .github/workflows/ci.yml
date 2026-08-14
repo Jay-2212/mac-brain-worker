@@ -7,8 +7,8 @@ on:
     branches: [main]
 
 # No Cloudflare account access is used or required — this workflow never
-# deploys. `wrangler deploy --dry-run` only validates that the Worker
-# bundles and wrangler.toml parses; it doesn't need CLOUDFLARE_API_TOKEN.
+# deploys. `wrangler deploy --dry-run` validates the standalone Core Worker,
+# its config, and its binding table without CLOUDFLARE_API_TOKEN.
 permissions:
   contents: read
 
@@ -32,28 +32,25 @@ jobs:
       - name: Unit tests
         run: npm test
 
-      - name: Wrangler dry-run (no deploy, no account access)
+      - name: Meridian Core Wrangler dry-run (no deploy, no account access)
         run: npm run dry-run
         env:
           WRANGLER_SEND_METRICS: 'false'
 
-      - name: Scan for tracked secrets and leaked resource identifiers
+      - name: Scan tracked files for secrets and personal resources
         run: |
-          # SECURITY.md intentionally names the historical placeholder token
-          # value (see its "Known historical exposure" section) — that's a
-          # reviewed, expected exception, not a gap in the scan. Every other
-          # tracked file, including all other *.md docs, is scanned.
+          # SECURITY.md contains a clearly labelled historical placeholder
+          # used only in rotation guidance. It is not a Core config or value.
           if git grep -nEI "mac-brain-secret-key-123|[0-9]{9,10}:[A-Za-z0-9_-]{35}" -- . ':!SECURITY.md' ':!.github/workflows/ci.yml' 2>/dev/null; then
-            echo "Potential committed secret found — see matches above."
+            echo "Potential committed secret found outside the reviewed security fixture."
             exit 1
           fi
-          # wrangler.toml intentionally holds this deployment's real D1
-          # database ID (see README's "Configure your own instance" section);
-          # wrangler.toml.example and every other tracked file must not
-          # contain anything UUID-shaped (D1 database IDs, Vectorize/Workers
-          # resource IDs) at all.
-          if git grep -nEI '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' -- . ':!SECURITY.md' ':!.github/workflows/ci.yml' ':!wrangler.toml' ':!worker-configuration.d.ts' 2>/dev/null; then
-            echo "Potential leaked Cloudflare resource ID (UUID-shaped) found outside wrangler.toml — see matches above."
+          if git grep -nEI '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' -- . ':!SECURITY.md' ':!.github/workflows/ci.yml' 2>/dev/null; then
+            echo "Potential personal Cloudflare resource ID found in tracked files."
             exit 1
           fi
-          echo "No known-bad secret patterns or leaked resource IDs found in tracked files."
+          if git grep -nEI 'database_id\s*=\s*"[0-9a-fA-F-]{36}"|mac-brain|BRAIN_WORKFLOW|TELEGRAM_BOT_TOKEN|AUTHORIZED_USER_ID' -- wrangler.toml wrangler.toml.example .dev.vars.example 2>/dev/null; then
+            echo "Personal or non-Core deployment configuration found."
+            exit 1
+          fi
+          echo "No known-bad secrets, personal IDs, or non-Core deployment bindings found."
