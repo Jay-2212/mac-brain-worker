@@ -11,6 +11,7 @@ import {
   updateLedger,
 } from '../provisioning/ledger.js';
 import { withGeneratedBearerSecret, writeEphemeralSecretsFile } from '../provisioning/secrets.js';
+import { TEST_VERSION_ID } from './worker-version-ids.js';
 
 const MANIFEST = {
   kind: 'meridian-release-manifest',
@@ -133,7 +134,7 @@ describe('nonsecret transaction ledger', () => {
         vectorize: { kind: 'vectorize', name: 'meridian-index-tx-ledger-candidate', providerId: 'meridian-index-tx-ledger-candidate', dimensions: 768, metric: 'cosine', createdByTransaction: true },
       },
       configDigest: `sha256:${'b'.repeat(64)}`,
-      deployment: { workerName: 'meridian-core-tx-ledger-candidate', versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee' },
+      deployment: { workerName: 'meridian-core-tx-ledger-candidate', versionId: TEST_VERSION_ID },
     });
 
     expect(() => updateLedger(ledger, { candidate: { ...candidate, artifact: { ...candidate.artifact, oauthToken: 'raw-token' } } })).toThrow(/candidate|oauthToken|allowed/i);
