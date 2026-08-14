@@ -95,6 +95,10 @@ describe('Phase 5B release contract', () => {
     }))).toThrow(/relative|absolute|path/i);
 
     expect(() => validateReleaseManifest(validManifest({
+      worker: { ...validManifest().worker, entrypoint: '..\\outside.js' },
+    }))).toThrow(/relative|path/i);
+
+    expect(() => validateReleaseManifest(validManifest({
       resources: {
         d1: { namePrefix: 'meridian-d1' },
         vectorize: { namePrefix: 'meridian-index', dimensions: 384, metric: 'cosine' },

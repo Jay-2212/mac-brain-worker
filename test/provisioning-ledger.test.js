@@ -109,6 +109,16 @@ describe('nonsecret transaction ledger', () => {
       validation: { state: 'passed', checks: [{ name: 'auth-negative', status: 'passed', details: 'raw provider response' }] },
     })).toThrow(/validation|detail/i);
   });
+
+  it('rejects credential and raw-content aliases in mutation state', () => {
+    const ledger = createLedger({ transactionId: 'tx-ledger-aliases', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY, now: '2026-08-14T12:00:00.000Z' });
+
+    expect(() => recordMutation(ledger, {
+      operation: 'diagnostic',
+      status: 'started',
+      resource: { content: 'raw provider body', credential: 'secret-value' },
+    })).toThrow(/nonsecret|content|credential/i);
+  });
 });
 
 describe('one-shot bearer secret handoff', () => {
