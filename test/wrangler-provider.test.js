@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import {
   materializeResourceNames,
+  renderBootstrapConfig,
   renderCandidateConfig,
   writeCandidateConfig,
 } from '../provisioning/config.js';
@@ -71,6 +72,18 @@ describe('candidate Wrangler config', () => {
     expect(rendered.text).not.toMatch(/telegram|workflow/i);
   });
 
+  it('renders an account-pinned bootstrap config before provider resources exist', () => {
+    const rendered = renderBootstrapConfig({ manifest: MANIFEST, accountId: ACCOUNT_ID, workerName: 'meridian-core-tx-001' });
+    const config = JSON.parse(rendered.text);
+
+    expect(config).toEqual({
+      name: 'meridian-core-tx-001',
+      main: '../src/index.js',
+      compatibility_date: '2026-08-01',
+      account_id: ACCOUNT_ID,
+    });
+  });
+
   it('writes candidate config only to an ephemeral private directory', async () => {
     const artifact = await writeCandidateConfig({ text: '{"name":"candidate"}\n', directory: process.cwd() });
     expect(artifact.path).toMatch(/wrangler\.jsonc$/);
@@ -92,7 +105,7 @@ describe('Wrangler provider adapter', () => {
       if (args[0] === 'd1' && args[1] === 'list') return { code: 0, stdout: '│ uuid │ name │\n│ d1-old │ unrelated-db │' };
       if (args[0] === 'vectorize' && args[1] === 'list') return { code: 0, stdout: '│ name │ dimensions │ metric │\n│ old-index │ 768 │ cosine │' };
       if (args[0] === 'ai' && args[1] === 'models' && args[2] === 'list') return { code: 0, stdout: 'bge-base-en-v1.5' };
-      if (args[0] === 'versions' && args[1] === 'upload') return { code: 0, stdout: `Version ID: ${'d'.repeat(8)}-1234-5678-9abc-${'e'.repeat(12)}` };
+      if (args[0] === 'versions' && args[1] === 'upload') return { code: 0, stdout: `Worker Version ID: ${'d'.repeat(8)}-1234-5678-9abc-${'e'.repeat(12)}` };
       if (args[0] === 'versions' && args[1] === 'view') return { code: 0, stdout: JSON.stringify({ id: args[2], name: 'meridian-core-tx-001' }) };
       return { code: 0, stdout: 'ok' };
     };
@@ -231,6 +244,13 @@ describe('Wrangler provider adapter', () => {
     const provider = createWranglerProvider({ runner, profile: 'meridian' });
 
     await expect(provider.inspectCandidate({ workerName: 'meridian-core-tx-001', versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee' })).rejects.toMatchObject({ name: 'ProviderCommandError' });
+  });
+
+  it('rejects malformed Worker version identifiers before deployment', async () => {
+    const provider = createWranglerProvider({ runner: async () => ({ code: 0, stdout: 'ok' }), profile: 'meridian' });
+
+    await expect(provider.deployCandidate({ workerName: 'meridian-core-tx-001', versionId: 'version-001' })).rejects.toMatchObject({ name: 'ProviderCommandError' });
+    await expect(provider.inspectCandidate({ workerName: 'meridian-core-tx-001', versionId: 'version-001' })).rejects.toMatchObject({ name: 'ProviderCommandError' });
   });
 
   it('never exposes a raw provider error body', async () => {

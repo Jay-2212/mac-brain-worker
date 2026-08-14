@@ -161,7 +161,12 @@ async function main(argv) {
   if (!sourceRoot) throw new Error('--source-root is required so the manifest digest is bound to the uploaded artifact');
   const statePath = options.statePath || defaultStatePath(options.transactionId);
   const store = makeStore(statePath);
-  let configArtifact;
+  const configArtifacts = [];
+  const writeEphemeralConfig = async (text) => {
+    const artifact = await writeCandidateConfig({ text, directory: sourceRoot });
+    configArtifacts.push(artifact);
+    return artifact.path;
+  };
   try {
     const result = await provision({
       manifest,
@@ -169,15 +174,13 @@ async function main(argv) {
       transactionId: options.transactionId,
       provider,
       ledgerStore: store,
-      configPath: async ({ text }) => {
-        configArtifact = await writeCandidateConfig({ text, directory: sourceRoot });
-        return configArtifact.path;
-      },
+      bootstrapConfigPath: async ({ text }) => writeEphemeralConfig(text),
+      configPath: async ({ text }) => writeEphemeralConfig(text),
       secretSink: ({ name, value }) => writeEphemeralSecretsFile({ name, value }),
     });
     process.stdout.write(`${JSON.stringify(summary(result.ledger), null, 2)}\n`);
   } finally {
-    await configArtifact?.cleanup?.();
+    await Promise.all(configArtifacts.map((artifact) => artifact.cleanup()));
   }
 }
 

@@ -74,6 +74,20 @@ export function renderCandidateConfig({ manifest, accountId, resources }) {
   return { text, digest: sha256Text(canonicalJson(config)), config };
 }
 
+export function renderBootstrapConfig({ manifest, accountId, workerName }) {
+  const normalized = validateReleaseManifest(manifest);
+  if (typeof accountId !== 'string' || !/^[0-9a-f]{32}$/i.test(accountId)) throw new Error('accountId must be a 32-character provider account ID');
+  if (typeof workerName !== 'string' || !/^[a-z][a-z0-9-]{0,62}$/.test(workerName)) throw new Error('workerName must be a legal Cloudflare Worker name');
+
+  const config = {
+    name: workerName,
+    main: `../${normalized.worker.entrypoint}`,
+    compatibility_date: normalized.worker.compatibilityDate,
+    account_id: accountId,
+  };
+  return { text: `${JSON.stringify(config, null, 2)}\n`, config };
+}
+
 export async function writeCandidateConfig({ text, directory = process.cwd() } = {}) {
   if (typeof text !== 'string' || text.length === 0) throw new Error('candidate config text is required');
   const temporaryDirectory = await mkdtemp(join(directory, '.meridian-phase5b-'));

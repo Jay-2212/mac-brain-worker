@@ -73,6 +73,7 @@
 
 **Interfaces:**
 - `materializeResourceNames(manifest, transactionId) -> { worker, d1, vectorize }`
+- `renderBootstrapConfig({ manifest, accountId, workerName }) -> { text, config }` (account-pinned config before resource creation)
 - `renderCandidateConfig({ manifest, accountId, resources }) -> { text, digest }` (the ephemeral config is written as a child of the selected source root)
 - `createWranglerProvider({ binary, cwd, profile, runner }) -> provider`
 - `provider.identify()`, `provider.inspectCapabilities()`, `provider.inventory(names)`
@@ -83,6 +84,8 @@
 - `provider.deployCandidate({ workerName, versionId, message })`
 - `provider.inspectCandidate({ workerName, versionId })`
 - Optional atomic cleanup hooks: `provider.deleteD1ByProviderId(...)`, `provider.deleteVectorizeByProviderId(...)`; the pinned Wrangler adapter intentionally provides neither because its CLI delete commands accept names only.
+
+The provisioner verifies the bootstrap config before early provider calls, cross-checks resumed candidate resources including immutable Vectorize attributes, accepts only UUID-form Worker versions, and fails closed on uncertain migrations unless the provider attests durable retry safety.
 
 - [ ] **Step 1: Write failing config/provider tests** for exact binding identifiers, account pinning, absence of Workflow/Telegram entries, unique-name materialization, ephemeral secrets-file transfer, noninteractive create/delete/migration flags, immutable upload/deploy commands, and safe errors without provider raw bodies.
 - [ ] **Step 2: Run the focused tests** and confirm they fail before implementation.

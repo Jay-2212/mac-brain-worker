@@ -85,21 +85,21 @@ npm run provision -- \
   --allow-live-mutation
 ```
 
-The CLI creates an ephemeral private Wrangler config under the source root after the D1 and Vectorize provider IDs are known, then removes it in a `finally` block. Relative Worker and migration paths therefore resolve against the selected artifact. It also creates a private mode-0600 secrets file for the immutable upload and removes it after the transaction. The ledger is written outside the repository by default at `~/.config/meridian/provisioning/<transaction>.json`; use `--state` to choose another nonsecret path.
+The CLI creates an ephemeral account-pinned bootstrap Wrangler config under the source root before capability reads, inventory, or D1/Vectorize creation, then creates a second resource-bound config after the provider IDs are known; both are removed in a `finally` block. Relative Worker and migration paths therefore resolve against the selected artifact. It also creates a private mode-0600 secrets file for the immutable upload and removes it after the transaction. The ledger is written outside the repository by default at `~/.config/meridian/provisioning/<transaction>.json`; use `--state` to choose another nonsecret path.
 
 The transaction order is:
 
-1. identify the account and inspect product capabilities;
-2. snapshot current relevant resources;
-3. create uniquely named D1 and Vectorize resources with durable create intents/results;
-4. materialize and digest the Core-only candidate config;
+1. identify the account and write an ephemeral account-pinned bootstrap config;
+2. inspect product capabilities and snapshot current relevant resources through that config;
+3. create uniquely named D1 and Vectorize resources with durable create intents/results through that config;
+4. materialize, read back, and digest the Core-only candidate config with the exact provider IDs;
 5. deliver the generated Core bearer once to the private ephemeral secrets-file sink;
 6. apply schema and ordered migrations;
-7. upload a Worker version with `--secrets-file`, then deploy that exact version at 100%;
-8. inspect the deployed version and run an injected validation suite when supplied;
+7. upload a Worker version with `--secrets-file`, then deploy that exact UUID-form version at 100%;
+8. inspect the deployed version and require the exact version ID plus Worker name, then run an injected validation suite when supplied;
 9. persist only nonsecret candidate, deployment, validation, and ownership state.
 
-The independent branch can reach `candidate_deployed`/`pending_acceptance` without a Core-specific validation runner. It must not call that state production-ready. A failed pre-upload migration can be retried because the D1 schema/migration operation is required to be retry-safe; an upload-started or uncertain secret state blocks automatic retry. The integration/acceptance chain supplies auth-negative, synthetic ingest/search/delete, health, diagnostics, and semantic-query checks against the actual Phase-5A contract.
+The independent branch can reach `candidate_deployed`/`pending_acceptance` without a Core-specific validation runner. It must not call that state production-ready. A failed pre-upload migration is retryable only when the injected provider explicitly exposes durable retry-safety evidence; an `in_progress` migration otherwise blocks automatic retry. An upload-started or uncertain secret state also blocks automatic retry. The integration/acceptance chain supplies auth-negative, synthetic ingest/search/delete, health, diagnostics, and semantic-query checks against the actual Phase-5A contract.
 
 ## Rollback
 
@@ -111,7 +111,7 @@ npm run provision -- \
   --allow-live-mutation
 ```
 
-Rollback verifies the tamper-evident ledger and account context, re-inventories resources, requires a matching succeeded create mutation, and compares exact recorded provider IDs and immutable attributes before any cleanup decision. Automatic cleanup additionally requires a provider method that deletes by exact provider ID atomically. The pinned Wrangler adapter does not expose that capability because its current D1/Vectorize delete commands accept names only; rollback therefore records `delete_unsupported` and performs no deletion with this adapter. A provider/API adapter with atomic ID deletion may be supplied later. Pre-existing and uncertain resources are preserved. Re-running rollback is idempotent. A Worker candidate is recorded as preserved because deleting a Worker/version is a separate destructive operator decision.
+Rollback verifies the tamper-evident ledger and account context, re-inventories resources, requires a matching succeeded create mutation, and compares exact recorded provider IDs and immutable attributes before any cleanup decision. Automatic cleanup additionally requires a provider method that deletes by exact provider ID atomically and a post-delete inventory proof that the exact resource is absent. The pinned Wrangler adapter does not expose that capability because its current D1/Vectorize delete commands accept names only; rollback therefore records `delete_unsupported` and performs no deletion with this adapter. A provider/API adapter with atomic ID deletion may be supplied later. A no-op or unverified delete response records `delete_unverified` and blocks completion. Pre-existing and uncertain resources are preserved. Re-running rollback is idempotent. A Worker candidate is recorded as preserved because deleting a Worker/version is a separate destructive operator decision.
 
 If ownership verification fails, rollback records `blocked` and performs no deletion for that resource. Do not resolve an ownership mismatch by deleting by name.
 
