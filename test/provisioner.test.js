@@ -600,6 +600,19 @@ describe('ownership-safe rollback', () => {
     expect(result.rollback.actions).toEqual([expect.objectContaining({ resource: 'd1', state: 'ownership_unproven' })]);
   });
 
+  it('blocks rollback when a Vectorize create intent has no durable provider result', async () => {
+    const transactionId = 'tx-rollback-unresolved-vectorize';
+    const provider = new FakeProvider();
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+    const pendingLedger = recordMutation(ledger, { operation: 'create-vectorize', status: 'started', resource: { name: materializeResourceNames(MANIFEST, transactionId).vectorize.name } }, '2026-08-14T12:00:01.000Z');
+    const store = memoryStore();
+
+    const result = await rollback({ ledger: pendingLedger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+
+    expect(result.rollback.state).toBe('blocked');
+    expect(result.rollback.actions).toEqual([expect.objectContaining({ resource: 'vectorize', state: 'ownership_unproven' })]);
+  });
+
   it('blocks rollback when a Worker reservation intent has no durable provider result', async () => {
     const transactionId = 'tx-rollback-unresolved-worker';
     const provider = new FakeProvider();
