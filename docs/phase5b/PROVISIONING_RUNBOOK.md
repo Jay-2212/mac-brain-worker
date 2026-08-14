@@ -111,7 +111,7 @@ npm run provision -- \
   --allow-live-mutation
 ```
 
-Rollback verifies the tamper-evident ledger and account context, re-inventories resources, requires a matching succeeded create mutation, compares exact recorded provider IDs and immutable attributes immediately before deletion, and deletes only D1/Vectorize resources recorded as `createdByTransaction: true`. It preserves pre-existing and uncertain resources. Re-running rollback is idempotent. A Worker candidate is recorded as preserved because deleting a Worker/version is a separate destructive operator decision.
+Rollback verifies the tamper-evident ledger and account context, re-inventories resources, requires a matching succeeded create mutation, and compares exact recorded provider IDs and immutable attributes before any cleanup decision. Automatic cleanup additionally requires a provider method that deletes by exact provider ID atomically. The pinned Wrangler adapter does not expose that capability because its current D1/Vectorize delete commands accept names only; rollback therefore records `delete_unsupported` and performs no deletion with this adapter. A provider/API adapter with atomic ID deletion may be supplied later. Pre-existing and uncertain resources are preserved. Re-running rollback is idempotent. A Worker candidate is recorded as preserved because deleting a Worker/version is a separate destructive operator decision.
 
 If ownership verification fails, rollback records `blocked` and performs no deletion for that resource. Do not resolve an ownership mismatch by deleting by name.
 
@@ -122,8 +122,8 @@ npm test
 npm run typecheck
 node --check scripts/provision.mjs
 npm run provision -- --help
-npm run provision -- --artifact-digest --source-root .
+npm run provision -- --artifact-digest --source-root /path/to/core-artifact
 npm run dry-run
 ```
 
-The candidate-config dry run should also be run against the ephemeral generated config and a synthetic secrets file before any live mutation. `npm run dry-run` validates the current checked-in Worker configuration only. Neither dry run is live deployment, migration, semantic search, auth-negative, or account-quota evidence.
+The candidate-config dry run should also be run against the ephemeral generated config and a synthetic secrets file before any live mutation. `npm run dry-run` validates the current checked-in Worker configuration only. The artifact digest command is locale-independent and rejects forbidden Telegram/Workflow markers; compute it from the minimized Core-only artifact root, not this historical repository root. Neither dry run is live deployment, migration, semantic search, auth-negative, or account-quota evidence.

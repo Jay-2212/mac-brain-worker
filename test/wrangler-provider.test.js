@@ -192,20 +192,12 @@ describe('Wrangler provider adapter', () => {
     expect(view.args).toEqual(expect.arrayContaining(['--config', 'candidate.jsonc', '--profile', 'meridian']));
   });
 
-  it('rechecks the exact provider ID immediately before a D1 delete', async () => {
-    const calls = [];
-    const runner = async (args) => {
-      calls.push(args);
-      if (args[0] === 'd1' && args[1] === 'list') return { code: 0, stdout: '│ uuid │ name │\n│ d1-target │ target-db │' };
-      return { code: 0, stdout: 'ok' };
-    };
+  it('does not expose an automatic name-based delete when Wrangler lacks provider-ID deletion', async () => {
+    const { runner } = makeRunner();
     const provider = createWranglerProvider({ runner, profile: 'meridian' });
 
-    await provider.deleteD1({ name: 'target-db', providerId: 'd1-target', configPath: 'candidate.jsonc' });
-    expect(calls[1]).toEqual(expect.arrayContaining(['d1', 'delete', 'target-db', '--config', 'candidate.jsonc', '--profile', 'meridian']));
-
-    await expect(provider.deleteD1({ name: 'target-db', providerId: 'replacement-id' })).rejects.toMatchObject({ name: 'ProviderCommandError' });
-    expect(calls.filter((args) => args[0] === 'd1' && args[1] === 'delete')).toHaveLength(1);
+    expect(provider.deleteD1ByProviderId).toBeUndefined();
+    expect(provider.deleteVectorizeByProviderId).toBeUndefined();
   });
 
   it('rejects a Vectorize create response whose immutable attributes drift', async () => {
