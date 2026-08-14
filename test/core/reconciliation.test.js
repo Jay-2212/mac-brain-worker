@@ -80,6 +80,7 @@ describe('staged Core generations', () => {
     expect(state.calls.filter((call) => call.method === 'batch')).toHaveLength(1);
     expect(state.sources.get('source-123').active_generation).toBe('generation-a');
     expect(state.versions.get(key('source-123', 'generation-a')).state).toBe('active');
+    expect(state.versions.get(key('source-123', 'generation-a')).committed_at).toBe('mock-committed-at');
   });
 
   it('treats a repeated identical chunk as idempotent', async () => {
@@ -109,6 +110,18 @@ describe('staged Core generations', () => {
     expect(state.versions.get(key('source-123', 'generation-a')).state).toBe('staging');
   });
 
+  it('cannot reactivate a cancelled generation', async () => {
+    const { env, state, key } = createCoreMockEnv();
+    const store = createCoreStore(env);
+    await store.beginVersion(beginInput('generation-a', 1));
+    await store.appendChunks({ source_id: 'source-123', generation: 'generation-a', chunks: [{ ordinal: 0, text: 'cancelled', vector_state: 'ready' }] });
+    await store.cancelVersion({ source_id: 'source-123', generation: 'generation-a' });
+
+    await expect(store.commitVersion({ source_id: 'source-123', generation: 'generation-a' })).rejects.toThrow(/staging/i);
+    expect(state.sources.get('source-123').active_generation).toBe(null);
+    expect(state.versions.get(key('source-123', 'generation-a')).state).toBe('cancelled');
+  });
+
   it('preserves the active generation when Vectorize reports a failed replacement', async () => {
     const { env, state, key } = createCoreMockEnv();
     const store = createCoreStore(env);
@@ -120,7 +133,24 @@ describe('staged Core generations', () => {
 
     await expect(store.commitVersion({ source_id: 'source-123', generation: 'generation-b' })).rejects.toThrow(/vector/i);
     expect(state.sources.get('source-123').active_generation).toBe('generation-a');
+    expect(state.sources.get('source-123').relative_path).toBe('notes/brief.md');
     expect(state.versions.get(key('source-123', 'generation-b')).state).toBe('staging');
+  });
+
+  it('rejects raw provider/path text instead of persisting it as vector error state', async () => {
+    const { env, state } = createCoreMockEnv();
+    const store = createCoreStore(env);
+    await store.beginVersion(beginInput('generation-a', 1));
+    const raw = 'provider body contains secret-token and /Users/jay/private.md';
+
+    await expect(store.appendChunks({
+      source_id: 'source-123',
+      generation: 'generation-a',
+      chunks: [{ ordinal: 0, text: 'chunk', vector_state: 'failed', vector_error: raw }],
+    })).rejects.toThrow(/vector error/i);
+    expect(state.chunks.size).toBe(0);
+    expect(JSON.stringify(state)).not.toContain('private.md');
+    expect(JSON.stringify(state)).not.toContain('secret-token');
   });
 
   it('cancels staging without changing the active generation and queues its vectors', async () => {
@@ -135,6 +165,7 @@ describe('staged Core generations', () => {
     await store.cancelVersion({ source_id: 'source-123', generation: 'generation-b' });
     expect(state.sources.get('source-123').active_generation).toBe('generation-a');
     expect(state.versions.get(key('source-123', 'generation-b')).state).toBe('cancelled');
+    expect(state.versions.get(key('source-123', 'generation-b')).cancelled_at).toBe('mock-cancelled-at');
     expect(await store.listCleanupBatch(10)).toHaveLength(1);
   });
 
@@ -172,5 +203,93 @@ describe('staged Core generations', () => {
     const matches = await store.listActiveMatches([oldId, newId]);
     expect(matches).toHaveLength(1);
     expect(matches[0].vector_id).toBe(newId);
+  });
+
+  it('keeps replacement metadata staged until commit', async () => {
+    const { env, state, key } = createCoreMockEnv();
+    const store = createCoreStore(env);
+    await store.beginVersion(beginInput('generation-a', 1));
+    await store.appendChunks({ source_id: 'source-123', generation: 'generation-a', chunks: [{ ordinal: 0, text: 'old', vector_state: 'ready' }] });
+    await store.commitVersion({ source_id: 'source-123', generation: 'generation-a' });
+    const oldMetadata = { ...state.sources.get('source-123') };
+
+    await store.beginVersion({ ...beginInput('generation-b', 1), relative_path: 'notes/new.md', display_name: 'new.md', content_hash: 'new-hash' });
+    expect(state.sources.get('source-123')).toMatchObject({
+      relative_path: oldMetadata.relative_path,
+      display_name: oldMetadata.display_name,
+      content_hash: oldMetadata.content_hash,
+      active_generation: 'generation-a',
+    });
+    await store.appendChunks({ source_id: 'source-123', generation: 'generation-b', chunks: [{ ordinal: 0, text: 'new', vector_state: 'failed', vector_error: 'PROVIDER_ERROR' }] });
+    await expect(store.commitVersion({ source_id: 'source-123', generation: 'generation-b' })).rejects.toThrow(/vector/i);
+    await store.cancelVersion({ source_id: 'source-123', generation: 'generation-b' });
+    expect(state.sources.get('source-123')).toMatchObject({
+      relative_path: oldMetadata.relative_path,
+      display_name: oldMetadata.display_name,
+      content_hash: oldMetadata.content_hash,
+      active_generation: 'generation-a',
+    });
+    expect(state.versions.get(key('source-123', 'generation-b'))).toMatchObject({
+      relative_path: 'notes/new.md',
+      display_name: 'new.md',
+      content_hash: 'new-hash',
+    });
+  });
+
+  it('deletes a source idempotently, clears its active pointer, and excludes deleted matches', async () => {
+    const { env, state } = createCoreMockEnv();
+    const store = createCoreStore(env);
+    await store.beginVersion(beginInput('generation-a', 1));
+    await store.appendChunks({ source_id: 'source-123', generation: 'generation-a', chunks: [{ ordinal: 0, text: 'old', vector_state: 'ready' }] });
+    await store.commitVersion({ source_id: 'source-123', generation: 'generation-a' });
+    const vectorId = (await store.getVersionProgress('source-123', 'generation-a')).chunks[0].vectorId;
+
+    await store.deleteSource('source-123');
+    const secondDelete = await store.deleteSource('source-123');
+    expect(secondDelete.state).toBe('deleted');
+    expect(state.sources.get('source-123').active_generation).toBe(null);
+    expect(state.calls.find((call) => typeof call.sql === 'string' && /UPDATE SOURCES SET status/i.test(call.sql))?.sql).toMatch(/active_generation\s*=\s*NULL/i);
+    expect(await store.listActiveMatches([vectorId])).toEqual([]);
+    expect(await store.listCleanupBatch(10)).toHaveLength(1);
+  });
+
+  it('requires remote cleanup completion before purging and preserves retry knowledge', async () => {
+    const { env, state } = createCoreMockEnv();
+    const store = createCoreStore(env);
+    await store.beginVersion(beginInput('generation-a', 1));
+    await store.appendChunks({ source_id: 'source-123', generation: 'generation-a', chunks: [{ ordinal: 0, text: 'old', vector_state: 'ready' }] });
+    await store.commitVersion({ source_id: 'source-123', generation: 'generation-a' });
+
+    const prepared = await store.preparePurge();
+    expect(prepared.vectorIds).toHaveLength(1);
+    const [vectorId] = prepared.vectorIds;
+    await store.recordCleanupResult({ vectorId, ok: false, error: 'provider body secret-token /Users/jay/private.md' });
+    await expect(store.purgeAll({ remoteCleanupConfirmed: true })).rejects.toThrow(/cleanup/i);
+    expect(state.sources.has('source-123')).toBe(true);
+    expect((await store.listCleanupBatch(10))[0]).toMatchObject({ vector_id: vectorId, state: 'retry' });
+    expect(JSON.stringify(state)).not.toContain('secret-token');
+    expect(JSON.stringify(state)).not.toContain('private.md');
+
+    await store.recordCleanupResult({ vectorId, ok: true });
+    await expect(store.purgeAll({ remoteCleanupConfirmed: true })).resolves.toEqual({ purged: true });
+    expect(state.sources.size).toBe(0);
+    expect(state.chunks.size).toBe(0);
+    expect(state.cleanup.size).toBe(0);
+  });
+
+  it('rolls back the pointer switch when the D1 batch fails', async () => {
+    const { env, state, key } = createCoreMockEnv();
+    const store = createCoreStore(env);
+    await store.beginVersion(beginInput('generation-a', 1));
+    await store.appendChunks({ source_id: 'source-123', generation: 'generation-a', chunks: [{ ordinal: 0, text: 'old', vector_state: 'ready' }] });
+    await store.commitVersion({ source_id: 'source-123', generation: 'generation-a' });
+    await store.beginVersion(beginInput('generation-b', 1));
+    await store.appendChunks({ source_id: 'source-123', generation: 'generation-b', chunks: [{ ordinal: 0, text: 'new', vector_state: 'ready' }] });
+    state.batchFailureAt = 1;
+
+    await expect(store.commitVersion({ source_id: 'source-123', generation: 'generation-b' })).rejects.toThrow(/batch failure/i);
+    expect(state.sources.get('source-123').active_generation).toBe('generation-a');
+    expect(state.versions.get(key('source-123', 'generation-a')).state).toBe('active');
+    expect(state.versions.get(key('source-123', 'generation-b')).state).toBe('staging');
   });
 });

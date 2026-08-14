@@ -46,7 +46,7 @@ export function createCoreStore(env) {
       'SELECT key, value, updated_at FROM core_runtime_state ORDER BY key',
     ).all()).results ?? [];
     const current = migrations.at(-1);
-    if (current) assertSchemaCompatibility(current);
+    assertSchemaCompatibility(migrations);
     return {
       schemaVersion: current?.version ?? null,
       migrations,
@@ -65,27 +65,22 @@ export function createCoreStore(env) {
       fail('VERSION_CONFLICT', 'Generation metadata conflicts with an existing version.');
     }
     await query(db,
-      `INSERT INTO sources
-        (source_id, relative_path, display_name, modified_at, content_hash)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(source_id) DO UPDATE SET
-         relative_path = excluded.relative_path,
-         display_name = excluded.display_name,
-         modified_at = excluded.modified_at,
-         content_hash = excluded.content_hash,
-         updated_at = CURRENT_TIMESTAMP`,
+      `INSERT INTO sources (source_id)
+       VALUES (?)
+       ON CONFLICT(source_id) DO NOTHING`,
       value.sourceId,
+    ).run();
+    await query(db,
+      `INSERT INTO document_versions
+        (source_id, generation, relative_path, display_name, modified_at, content_hash, expected_chunks)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(source_id, generation) DO NOTHING`,
+      value.sourceId,
+      value.generation,
       value.relativePath,
       value.displayName ?? null,
       value.modifiedAt,
       value.contentHash,
-    ).run();
-    await query(db,
-      `INSERT INTO document_versions (source_id, generation, expected_chunks)
-       VALUES (?, ?, ?)
-       ON CONFLICT(source_id, generation) DO NOTHING`,
-      value.sourceId,
-      value.generation,
       value.expectedChunks,
     ).run();
     return { sourceId: value.sourceId, generation: value.generation, expectedChunks: value.expectedChunks, state: existing?.state ?? 'staging' };
@@ -94,7 +89,7 @@ export function createCoreStore(env) {
   async function appendChunks(input) {
     const value = validateIngestInput(input);
     const version = await query(db,
-      'SELECT source_id, generation, expected_chunks, state FROM document_versions WHERE source_id = ? AND generation = ?',
+      'SELECT source_id, generation, relative_path, display_name, modified_at, content_hash, expected_chunks, state FROM document_versions WHERE source_id = ? AND generation = ?',
       value.sourceId, value.generation,
     ).first();
     if (!version) fail('VERSION_NOT_FOUND', 'Generation was not found.', 404);
@@ -144,7 +139,7 @@ export function createCoreStore(env) {
   async function getVersionProgress(sourceId, generation) {
     const value = validateCommitInput({ sourceId, generation });
     const version = await query(db,
-      'SELECT source_id, generation, expected_chunks, state FROM document_versions WHERE source_id = ? AND generation = ?',
+      'SELECT source_id, generation, relative_path, display_name, modified_at, content_hash, expected_chunks, state FROM document_versions WHERE source_id = ? AND generation = ?',
       value.sourceId, value.generation,
     ).first();
     if (!version) fail('VERSION_NOT_FOUND', 'Generation was not found.', 404);
@@ -155,6 +150,10 @@ export function createCoreStore(env) {
     return {
       sourceId: value.sourceId,
       generation: value.generation,
+      relativePath: version.relative_path,
+      displayName: version.display_name,
+      modifiedAt: version.modified_at,
+      contentHash: version.content_hash,
       expectedChunks: version.expected_chunks,
       state: version.state,
       chunks: rows.map(rowToChunk),
@@ -164,6 +163,7 @@ export function createCoreStore(env) {
   async function commitVersion(input) {
     const value = validateCommitInput(input);
     const progress = await getVersionProgress(value.sourceId, value.generation);
+    if (progress.state !== 'staging') fail('VERSION_NOT_STAGING', 'Generation is not staging.');
     assertCompleteGeneration(progress);
     const source = await query(db,
       'SELECT source_id, active_generation, status FROM sources WHERE source_id = ?',
@@ -180,7 +180,7 @@ export function createCoreStore(env) {
 
     const statements = [
       query(db,
-        'UPDATE DOCUMENT_VERSIONS SET state = ? WHERE source_id = ? AND generation = ?',
+        'UPDATE DOCUMENT_VERSIONS SET state = ?, committed_at = CURRENT_TIMESTAMP WHERE source_id = ? AND generation = ?',
         'active', value.sourceId, value.generation,
       ),
     ];
@@ -197,8 +197,22 @@ export function createCoreStore(env) {
       }
     }
     statements.push(query(db,
-      'UPDATE SOURCES SET active_generation = ?, status = ? WHERE source_id = ?',
-      value.generation, 'active', value.sourceId,
+      `UPDATE SOURCES SET
+         active_generation = ?,
+         relative_path = ?,
+         display_name = ?,
+         modified_at = ?,
+         content_hash = ?,
+         status = ?,
+         updated_at = CURRENT_TIMESTAMP
+       WHERE source_id = ?`,
+      value.generation,
+      progress.relativePath,
+      progress.displayName,
+      progress.modifiedAt,
+      progress.contentHash,
+      'active',
+      value.sourceId,
     ));
     await db.batch(statements);
     return { sourceId: value.sourceId, generation: value.generation, previousGeneration: oldGeneration ?? null, state: 'active' };
@@ -209,7 +223,7 @@ export function createCoreStore(env) {
     const progress = await getVersionProgress(value.sourceId, value.generation);
     if (progress.state === 'active') fail('VERSION_ACTIVE', 'Active generation cannot be cancelled.');
     await query(db,
-      'UPDATE DOCUMENT_VERSIONS SET state = ? WHERE source_id = ? AND generation = ?',
+      'UPDATE DOCUMENT_VERSIONS SET state = ?, cancelled_at = CURRENT_TIMESTAMP WHERE source_id = ? AND generation = ?',
       'cancelled', value.sourceId, value.generation,
     ).run();
     for (const chunk of progress.chunks) {
@@ -254,11 +268,43 @@ export function createCoreStore(env) {
         chunk.vector_id, chunk.source_id, chunk.generation, chunk.ordinal,
       ).run();
     }
-    await query(db, 'UPDATE SOURCES SET STATUS = ? WHERE source_id = ?', 'deleted', value.sourceId).run();
+    await query(db,
+      'UPDATE SOURCES SET status = ?, active_generation = NULL, updated_at = CURRENT_TIMESTAMP WHERE source_id = ?',
+      'deleted', value.sourceId,
+    ).run();
     return { sourceId: value.sourceId, state: 'deleted', queued: chunks.length };
   }
 
-  async function purgeAll() {
+  async function preparePurge() {
+    const chunks = (await query(db,
+      'SELECT source_id, generation, ordinal, vector_id FROM document_chunks ORDER BY source_id, generation, ordinal',
+    ).all()).results ?? [];
+    for (const chunk of chunks) {
+      await query(db,
+        'INSERT INTO VECTOR_CLEANUP (vector_id, source_id, generation, ordinal) VALUES (?, ?, ?, ?) ON CONFLICT(vector_id) DO NOTHING',
+        chunk.vector_id, chunk.source_id, chunk.generation, chunk.ordinal,
+      ).run();
+    }
+    const cleanup = (await query(db,
+      'SELECT vector_id, state FROM vector_cleanup ORDER BY created_at',
+    ).all()).results ?? [];
+    return { vectorIds: cleanup.map((row) => row.vector_id), state: 'cleanup_required' };
+  }
+
+  async function purgeAll(input) {
+    if (input?.remoteCleanupConfirmed !== true) {
+      fail('PURGE_PRECONDITION', 'Remote vector cleanup is required before purge.');
+    }
+    const chunks = (await query(db,
+      'SELECT vector_id FROM document_chunks ORDER BY vector_id',
+    ).all()).results ?? [];
+    const cleanup = (await query(db,
+      'SELECT vector_id, state FROM vector_cleanup ORDER BY created_at',
+    ).all()).results ?? [];
+    const cleanupById = new Map(cleanup.map((row) => [row.vector_id, row.state]));
+    const pending = cleanup.some((row) => row.state !== 'purged')
+      || chunks.some((row) => cleanupById.get(row.vector_id) !== 'purged');
+    if (pending) fail('PURGE_CLEANUP_REQUIRED', 'Remote vector cleanup is incomplete.');
     await query(db, 'DELETE FROM DOCUMENT_CHUNKS').run();
     await query(db, 'DELETE FROM DOCUMENT_VERSIONS').run();
     await query(db, 'DELETE FROM VECTOR_CLEANUP').run();
@@ -295,6 +341,7 @@ export function createCoreStore(env) {
     listActiveMatches,
     deleteSource,
     purgeAll,
+    preparePurge,
     listCleanupBatch,
     recordCleanupResult,
   };

@@ -8,6 +8,8 @@ import {
   FRESH_SCHEMA_TABLES,
   assertSchemaCompatibility,
 } from '../../src/core/schema.js';
+import { createCoreStore } from '../../src/core/storage.js';
+import { createCoreMockEnv } from './core-mocks.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -35,6 +37,10 @@ describe('Core schema contract', () => {
     expect(schema).not.toMatch(/message_logs|documents\b/);
     expect(schema).toMatch(/INSERT INTO core_schema_migrations/i);
     expect(schema).toMatch(/INSERT INTO core_runtime_state/i);
+    expect(schema).toMatch(/core_install/i);
+    expect(schema).toMatch(/ready/i);
+    expect(schema).toMatch(/not_applicable/i);
+    expect(schema).not.toMatch(/rebuild_required/i);
   });
 
   it('keeps the Wave-0 upgrade additive and records privacy-safe rebuild state', () => {
@@ -50,9 +56,30 @@ describe('Core schema contract', () => {
     expect(indexes).toMatch(/INSERT INTO core_schema_migrations/i);
   });
 
-  it('accepts only the current migration ledger version', () => {
-    expect(assertSchemaCompatibility({ version: 2 })).toEqual({ version: 2 });
-    expect(() => assertSchemaCompatibility({ version: 1 })).toThrow(/schema/i);
+  it('accepts only the complete ordered migration ledger', () => {
+    const ledger = [
+      { version: 1, name: 'core-foundation' },
+      { version: 2, name: 'core-indexes' },
+    ];
+    expect(assertSchemaCompatibility(ledger)).toEqual(ledger);
+    expect(() => assertSchemaCompatibility([{ version: 2, name: 'core-indexes' }])).toThrow(/schema/i);
+    expect(() => assertSchemaCompatibility([
+      { version: 1, name: 'core-foundation' },
+      { version: 2, name: 'wrong-name' },
+    ])).toThrow(/schema/i);
     expect(() => assertSchemaCompatibility(null)).toThrow(/schema/i);
+  });
+
+  it('readMigrationState rejects incomplete or mismatched ledgers', async () => {
+    const complete = createCoreStore(createCoreMockEnv({ migrations: [
+      { version: 1, name: 'core-foundation' },
+      { version: 2, name: 'core-indexes' },
+    ] }).env);
+    expect((await complete.readMigrationState()).schemaVersion).toBe(2);
+
+    const incomplete = createCoreStore(createCoreMockEnv({ migrations: [
+      { version: 1, name: 'core-foundation' },
+    ] }).env);
+    await expect(incomplete.readMigrationState()).rejects.toThrow(/schema/i);
   });
 });

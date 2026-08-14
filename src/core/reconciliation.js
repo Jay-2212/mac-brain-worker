@@ -10,6 +10,7 @@ import {
 } from './identity.js';
 
 const VECTOR_STATES = new Set(['pending', 'ready', 'failed']);
+const VECTOR_ERROR_CODES = new Set(['PROVIDER_ERROR', 'VECTORIZE_ERROR', 'TIMEOUT', 'UNKNOWN_ERROR']);
 
 function invalid(message, code = 'VALIDATION_ERROR', status = 400) {
   throw new CoreError(code, message, status);
@@ -33,8 +34,8 @@ function validateVectorState(value) {
 
 function validateVectorError(value) {
   if (value === undefined || value === null) return null;
-  if (typeof value !== 'string' || value.length === 0 || value.length > 128 || /[\u0000\r\n]/.test(value)) {
-    invalid('Invalid vector error.');
+  if (typeof value !== 'string' || !VECTOR_ERROR_CODES.has(value)) {
+    invalid('Invalid vector error classification.');
   }
   return value;
 }

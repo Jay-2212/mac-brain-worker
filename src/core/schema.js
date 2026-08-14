@@ -16,12 +16,16 @@ export const FRESH_SCHEMA_TABLES = Object.freeze([
   'vector_cleanup',
 ]);
 
-export function assertSchemaCompatibility(row) {
-  const version = row && typeof row === 'object'
-    ? (row.version ?? row.schema_version)
-    : undefined;
-  if (version !== CORE_SCHEMA_VERSION) {
+export function assertSchemaCompatibility(input) {
+  const ledger = Array.isArray(input) ? input : input?.migrations;
+  const compatible = Array.isArray(ledger)
+    && ledger.length === CORE_MIGRATIONS.length
+    && ledger.every((row, index) => (
+      row?.version === CORE_MIGRATIONS[index].version
+      && row?.name === CORE_MIGRATIONS[index].name
+    ));
+  if (!compatible) {
     throw new CoreError('SCHEMA_INCOMPATIBLE', 'Core schema is incompatible.', 409);
   }
-  return row;
+  return input;
 }

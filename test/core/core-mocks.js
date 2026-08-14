@@ -7,6 +7,7 @@ export function createCoreMockEnv(options = {}) {
     runtime: new Map(options.runtime ?? []),
     cleanup: new Map(options.cleanup ?? []),
     calls: [],
+    batchFailureAt: options.batchFailureAt ?? null,
   };
 
   function key(sourceId, generation) {
@@ -56,16 +57,19 @@ export function createCoreMockEnv(options = {}) {
         }
         if (normalized.includes('FROM DOCUMENT_CHUNKS') && !normalized.includes('FROM DOCUMENT_CHUNKS C')) {
           const rows = [...state.chunks.values()]
-            .filter((row) => row.source_id === args[0] && row.generation === args[1])
+            .filter((row) => args.length === 0
+              || (args.length === 1 && row.source_id === args[0])
+              || (row.source_id === args[0] && row.generation === args[1]))
             .sort((a, b) => a.ordinal - b.ordinal);
           return { results: rows };
         }
         if (normalized.includes('FROM VECTOR_CLEANUP')) {
           const limit = args[0];
+          const rows = [...state.cleanup.values()].sort((a, b) => a.created_at.localeCompare(b.created_at));
+          if (!normalized.includes("STATE IN ('QUEUED', 'RETRY')")) return { results: rows };
           return {
-            results: [...state.cleanup.values()]
+            results: rows
               .filter((row) => row.state === 'queued' || row.state === 'retry')
-              .sort((a, b) => a.created_at.localeCompare(b.created_at))
               .slice(0, limit),
           };
         }
@@ -74,7 +78,10 @@ export function createCoreMockEnv(options = {}) {
           return {
             results: [...state.chunks.values()]
               .filter((row) => ids.includes(row.vector_id))
-              .filter((row) => state.sources.get(row.source_id)?.active_generation === row.generation)
+              .filter((row) => {
+                const source = state.sources.get(row.source_id);
+                return source?.active_generation === row.generation && source.status === 'active';
+              })
               .map((row) => ({
                 source_id: row.source_id,
                 generation: row.generation,
@@ -94,22 +101,26 @@ export function createCoreMockEnv(options = {}) {
           const [sourceId, relativePath, displayName, modifiedAt, contentHash] = args;
           const existing = state.sources.get(sourceId);
           state.sources.set(sourceId, {
-            ...(existing ?? { active_generation: null, status: 'active' }),
+            ...(existing ?? { active_generation: null, status: 'active', relative_path: null, display_name: null, modified_at: null, content_hash: null }),
             source_id: sourceId,
-            relative_path: relativePath,
-            display_name: displayName,
-            modified_at: modifiedAt,
-            content_hash: contentHash,
+            relative_path: existing?.relative_path ?? relativePath,
+            display_name: existing?.display_name ?? displayName,
+            modified_at: existing?.modified_at ?? modifiedAt,
+            content_hash: existing?.content_hash ?? contentHash,
           });
           return { success: true };
         }
         if (normalized.startsWith('INSERT INTO DOCUMENT_VERSIONS')) {
-          const [sourceId, generation, expectedChunks] = args;
+          const [sourceId, generation, relativePath, displayName, modifiedAt, contentHash, expectedChunks] = args;
           const existing = state.versions.get(key(sourceId, generation));
           state.versions.set(key(sourceId, generation), {
             ...(existing ?? { state: 'staging', committed_at: null, cancelled_at: null }),
             source_id: sourceId,
             generation,
+            relative_path: relativePath,
+            display_name: displayName,
+            modified_at: modifiedAt,
+            content_hash: contentHash,
             expected_chunks: expectedChunks,
           });
           return { success: true };
@@ -135,9 +146,16 @@ export function createCoreMockEnv(options = {}) {
           return { success: true };
         }
         if (normalized.startsWith('UPDATE SOURCES SET ACTIVE_GENERATION')) {
-          const [generation, _status, sourceId] = args;
+          const [generation, relativePath, displayName, modifiedAt, contentHash, _status, sourceId] = args;
           const row = state.sources.get(sourceId);
-          if (row) Object.assign(row, { active_generation: generation, status: 'active' });
+          if (row) Object.assign(row, {
+            active_generation: generation,
+            relative_path: relativePath,
+            display_name: displayName,
+            modified_at: modifiedAt,
+            content_hash: contentHash,
+            status: 'active',
+          });
           return { success: true };
         }
         if (normalized.startsWith('UPDATE SOURCES SET STATUS')) {
@@ -149,7 +167,11 @@ export function createCoreMockEnv(options = {}) {
         if (normalized.startsWith('UPDATE DOCUMENT_VERSIONS SET STATE')) {
           const [versionState, sourceId, generation] = args;
           const row = state.versions.get(key(sourceId, generation));
-          if (row) Object.assign(row, { state: versionState });
+          if (row) Object.assign(row, {
+            state: versionState,
+            committed_at: versionState === 'active' ? 'mock-committed-at' : row.committed_at,
+            cancelled_at: versionState === 'cancelled' ? 'mock-cancelled-at' : row.cancelled_at,
+          });
           return { success: true };
         }
         if (normalized.startsWith('INSERT INTO VECTOR_CLEANUP')) {
@@ -210,7 +232,10 @@ export function createCoreMockEnv(options = {}) {
       });
       try {
         const results = [];
-        for (const item of statements) results.push(await item.run());
+        for (const [index, item] of statements.entries()) {
+          if (state.batchFailureAt === index) throw new Error('simulated D1 batch failure');
+          results.push(await item.run());
+        }
         return results;
       } catch (error) {
         state.sources = new Map(snapshot.sources);

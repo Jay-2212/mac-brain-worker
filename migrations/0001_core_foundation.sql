@@ -6,7 +6,7 @@
 
 CREATE TABLE IF NOT EXISTS sources (
   source_id TEXT PRIMARY KEY,
-  relative_path TEXT NOT NULL,
+  relative_path TEXT,
   display_name TEXT,
   modified_at TEXT,
   content_hash TEXT,
@@ -19,6 +19,10 @@ CREATE TABLE IF NOT EXISTS sources (
 CREATE TABLE IF NOT EXISTS document_versions (
   source_id TEXT NOT NULL REFERENCES sources(source_id),
   generation TEXT NOT NULL,
+  relative_path TEXT NOT NULL,
+  display_name TEXT,
+  modified_at TEXT,
+  content_hash TEXT,
   expected_chunks INTEGER NOT NULL CHECK (expected_chunks >= 0),
   state TEXT NOT NULL DEFAULT 'staging' CHECK (state IN ('staging', 'active', 'superseded', 'cancelled')),
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
