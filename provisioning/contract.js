@@ -5,6 +5,7 @@ export const CANDIDATE_KIND = 'meridian-candidate';
 export const CONTRACT_VERSION = 1;
 
 const FORBIDDEN_TERMS = ['telegram', 'workflow', 'brainqueryworkflow'];
+const CORE_PROFILE_MODULES = new Set(['core', 'semantic-search']);
 const NAME_PATTERN = /^[a-z][a-z0-9-]{0,62}$/;
 const SECRET_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,127}$/;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
@@ -139,6 +140,9 @@ export function validateReleaseManifest(input) {
   requiredString(profile, 'name');
   if (!Array.isArray(profile.modules) || profile.modules.length === 0 || profile.modules.some((module) => typeof module !== 'string' || module.length === 0)) {
     throw new ContractError('profile.modules must contain at least one module name');
+  }
+  if (new Set(profile.modules).size !== profile.modules.length || !profile.modules.includes('core') || profile.modules.some((module) => !CORE_PROFILE_MODULES.has(module))) {
+    throw new ContractError('profile.modules must be the unique Core-only module set: core and semantic-search');
   }
 
   const workersAI = requiredRecord(manifest, 'workersAI');

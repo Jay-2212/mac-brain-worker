@@ -252,24 +252,6 @@ export function createWranglerProvider({ runner = createProcessRunner(), profile
       return { workerName, versionId: returnedId, state: 'observed' };
     },
 
-    async deleteD1({ name, providerId, configPath } = {}) {
-      if (typeof providerId !== 'string' || providerId.length === 0) throw new ProviderCommandError('d1 delete ownership', 0);
-      const current = parseD1List(await invoke('d1 list', ['d1', 'list'], { configPath })).find((resource) => resource.name === name);
-      if (!current || current.providerId !== providerId) throw new ProviderCommandError('d1 delete ownership', 0);
-      await invoke('d1 delete', ['d1', 'delete', name, '--skip-confirmation'], { configPath });
-      return { name, state: 'deleted' };
-    },
-
-    async deleteVectorize({ name, providerId, dimensions, metric, configPath } = {}) {
-      if (typeof providerId !== 'string' || providerId.length === 0) throw new ProviderCommandError('vectorize delete ownership', 0);
-      const current = parseVectorizeList(await invoke('vectorize list', ['vectorize', 'list'], { configPath })).find((resource) => resource.name === name);
-      if (!current || current.providerId !== providerId || (dimensions !== undefined && current.dimensions !== dimensions) || (metric !== undefined && current.metric !== metric)) {
-        throw new ProviderCommandError('vectorize delete ownership', 0);
-      }
-      await invoke('vectorize delete', ['vectorize', 'delete', name, '--force'], { configPath });
-      return { name, state: 'deleted' };
-    },
-
     // Exported for adapter-contract tests and for future integrations that need
     // to compare the exact nonsecret candidate payload without raw CLI output.
     canonicalize(value) {

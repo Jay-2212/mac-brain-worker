@@ -44,7 +44,7 @@ function clone(value) {
 }
 
 class FakeProvider {
-  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false } = {}) {
+  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true } = {}) {
     this.failAt = failAt;
     this.vectorizeAttributesDrift = vectorizeAttributesDrift;
     this.calls = [];
@@ -53,6 +53,10 @@ class FakeProvider {
       d1: clone(preExisting.d1 || []),
       vectorize: clone(preExisting.vectorize || []),
     };
+    if (!atomicDeleteByProviderId) {
+      this.deleteD1ByProviderId = undefined;
+      this.deleteVectorizeByProviderId = undefined;
+    }
   }
 
   maybeFail(operation) {
@@ -133,14 +137,18 @@ class FakeProvider {
     return { versionId, state: 'observed' };
   }
 
-  async deleteD1({ name }) {
+  async deleteD1ByProviderId({ name, providerId }) {
     this.calls.push({ operation: 'delete-d1', name });
+    const current = this.resources.d1.find((resource) => resource.name === name);
+    if (current?.providerId !== providerId) throw new Error('provider ID mismatch');
     this.resources.d1 = this.resources.d1.filter((resource) => resource.name !== name);
     return { name, state: 'deleted' };
   }
 
-  async deleteVectorize({ name }) {
+  async deleteVectorizeByProviderId({ name, providerId, dimensions, metric }) {
     this.calls.push({ operation: 'delete-vectorize', name });
+    const current = this.resources.vectorize.find((resource) => resource.name === name);
+    if (current?.providerId !== providerId || current.dimensions !== dimensions || current.metric !== metric) throw new Error('provider attributes mismatch');
     this.resources.vectorize = this.resources.vectorize.filter((resource) => resource.name !== name);
     return { name, state: 'deleted' };
   }
@@ -346,6 +354,19 @@ describe('ownership-safe rollback', () => {
     expect(deleteCalls).toHaveLength(2);
     expect(twice.rollback.state).toBe('rolled_back');
     expect(provider.calls.filter((call) => typeof call === 'object' && call.operation.startsWith('delete-'))).toHaveLength(2);
+  });
+
+  it('blocks automatic rollback when the provider lacks atomic provider-ID deletion', async () => {
+    const provider = new FakeProvider({ atomicDeleteByProviderId: false });
+    const store = memoryStore();
+    const result = await provision(options(provider, store, 'tx-rollback-no-atomic-delete'));
+    const rolledBack = await rollback({ ledger: result.ledger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+
+    expect(rolledBack.rollback.state).toBe('blocked');
+    expect(rolledBack.rollback.actions).toEqual([expect.objectContaining({ resource: 'vectorize', state: 'delete_unsupported' })]);
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation.startsWith('delete-'))).toBe(false);
+    expect(provider.resources.vectorize).toHaveLength(1);
+    expect(provider.resources.d1).toHaveLength(1);
   });
 
   it('blocks rollback when the provider identifier no longer matches', async () => {

@@ -65,7 +65,7 @@ describe('Phase 5B release contract', () => {
   it('rejects Telegram and Workflow coupling in modules or bindings', () => {
     expect(() => validateReleaseManifest(validManifest({
       profile: { name: 'core', modules: ['core', 'telegram'] },
-    }))).toThrow(/telegram/i);
+    }))).toThrow(/telegram|Core-only/i);
 
     expect(() => validateReleaseManifest(validManifest({
       worker: {
@@ -73,6 +73,20 @@ describe('Phase 5B release contract', () => {
         bindings: { d1: 'DB', vectorize: 'VECTOR_INDEX', ai: 'AI', workflow: 'BRAIN_WORKFLOW' },
       },
     }))).toThrow(/workflow/i);
+  });
+
+  it('rejects modules outside the explicit Core-only allowlist', () => {
+    expect(() => validateReleaseManifest(validManifest({
+      profile: { name: 'core', modules: ['core', 'telegram-search'] },
+    }))).toThrow(/Core-only|module/i);
+
+    expect(() => validateReleaseManifest(validManifest({
+      profile: { name: 'core', modules: ['core', 'indexer'] },
+    }))).toThrow(/Core-only|module/i);
+
+    expect(() => validateReleaseManifest(validManifest({
+      profile: { name: 'core', modules: ['core', 'core'] },
+    }))).toThrow(/Core-only|module/i);
   });
 
   it('rejects absolute paths and AI/Vectorize dimension drift', () => {

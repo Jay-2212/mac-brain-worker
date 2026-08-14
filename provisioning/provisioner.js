@@ -486,12 +486,28 @@ export async function rollback({ ledger, provider, ledgerStore, configPath, cloc
       await save(ledgerStore, next);
       return next;
     }
+    const deleteByProviderId = kind === 'vectorize'
+      ? provider.deleteVectorizeByProviderId
+      : provider.deleteD1ByProviderId;
+    if (typeof deleteByProviderId !== 'function') {
+      next = rollbackAction(next, {
+        resource: kind,
+        name: owned.name,
+        providerId: owned.providerId,
+        state: 'delete_unsupported',
+        reason: 'provider does not expose an atomic provider-ID delete operation',
+      }, clock);
+      next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
+      await save(ledgerStore, next);
+      return next;
+    }
     try {
-      if (kind === 'vectorize') {
-        await provider.deleteVectorize({ name: owned.name, providerId: owned.providerId, dimensions: owned.dimensions, metric: owned.metric, configPath });
-      } else {
-        await provider.deleteD1({ name: owned.name, providerId: owned.providerId, configPath });
-      }
+      await deleteByProviderId.call(provider, {
+        name: owned.name,
+        providerId: owned.providerId,
+        ...(kind === 'vectorize' ? { dimensions: owned.dimensions, metric: owned.metric } : {}),
+        configPath,
+      });
       next = rollbackAction(next, { resource: kind, name: owned.name, providerId: owned.providerId, state: 'deleted' }, clock);
       await save(ledgerStore, next);
       inventory = await provider.inventory({ workerName, configPath });

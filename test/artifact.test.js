@@ -21,4 +21,23 @@ describe('artifact source digest', () => {
     expect(first).toMatch(/^sha256:[0-9a-f]{64}$/);
     await rm(root, { recursive: true, force: true });
   });
+
+  it('uses locale-independent ordering and rejects forbidden Core-scope markers', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-artifact-scope-'));
+    await writeFile(join(root, 'a'), 'a\n');
+    await writeFile(join(root, 'ä'), 'umlaut\n');
+    await writeFile(join(root, 'b'), 'b\n');
+
+    const originalLocaleCompare = String.prototype.localeCompare;
+    String.prototype.localeCompare = () => { throw new Error('localeCompare must not be used for artifact ordering'); };
+    try {
+      await expect(computeArtifactDigest(root)).resolves.toMatch(/^sha256:[0-9a-f]{64}$/);
+    } finally {
+      String.prototype.localeCompare = originalLocaleCompare;
+    }
+
+    await writeFile(join(root, 'core.js'), 'export const workflow = false;\n');
+    await expect(computeArtifactDigest(root)).rejects.toThrow(/forbidden workflow marker/i);
+    await rm(root, { recursive: true, force: true });
+  });
 });

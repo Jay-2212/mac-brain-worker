@@ -82,7 +82,7 @@
 - `provider.uploadCandidate({ configPath, workerName, secretFilePath, message })`
 - `provider.deployCandidate({ workerName, versionId, message })`
 - `provider.inspectCandidate({ workerName, versionId })`
-- `provider.deleteD1(name)`, `provider.deleteVectorize(name)`
+- Optional atomic cleanup hooks: `provider.deleteD1ByProviderId(...)`, `provider.deleteVectorizeByProviderId(...)`; the pinned Wrangler adapter intentionally provides neither because its CLI delete commands accept names only.
 
 - [ ] **Step 1: Write failing config/provider tests** for exact binding identifiers, account pinning, absence of Workflow/Telegram entries, unique-name materialization, ephemeral secrets-file transfer, noninteractive create/delete/migration flags, immutable upload/deploy commands, and safe errors without provider raw bodies.
 - [ ] **Step 2: Run the focused tests** and confirm they fail before implementation.
