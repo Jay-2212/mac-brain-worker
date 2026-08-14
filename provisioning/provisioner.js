@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { materializeResourceNames, renderBootstrapConfig, renderCandidateConfig } from './config.js';
 import { computeArtifactDigest } from './artifact.js';
 import { canonicalJson, createCandidate, validateReleaseManifest, verifyCandidate } from './contract.js';
@@ -96,7 +97,44 @@ function materializedPlan(manifest, transactionId, ledger) {
   };
 }
 
-async function verifyRuntimeConfig(configPath, rendered) {
+function isPathWithin(root, target) {
+  const relativePath = relative(root, target);
+  return relativePath !== '..' && !relativePath.startsWith(`..${sep}`) && !isAbsolute(relativePath);
+}
+
+async function verifyArtifactConfigPaths(configPath, parsed, { sourceRoot, entrypoint, migrationsDirectory }) {
+  let artifactRoot;
+  let actualConfigPath;
+  try {
+    artifactRoot = await realpath(sourceRoot);
+    actualConfigPath = await realpath(configPath);
+  } catch {
+    throw new ProvisioningError('candidate_config_path_invalid', 'verify-config');
+  }
+  if (!isPathWithin(artifactRoot, actualConfigPath)) throw new ProvisioningError('candidate_config_path_invalid', 'verify-config');
+
+  const assertConfiguredPath = async (configuredPath, expectedRelativePath) => {
+    if (typeof configuredPath !== 'string') throw new ProvisioningError('candidate_config_path_invalid', 'verify-config');
+    let actualPath;
+    let expectedPath;
+    try {
+      actualPath = await realpath(resolve(dirname(actualConfigPath), configuredPath));
+      expectedPath = await realpath(resolve(artifactRoot, expectedRelativePath));
+    } catch {
+      throw new ProvisioningError('candidate_config_path_invalid', 'verify-config');
+    }
+    if (!isPathWithin(artifactRoot, actualPath) || actualPath !== expectedPath) {
+      throw new ProvisioningError('candidate_config_path_invalid', 'verify-config');
+    }
+  };
+
+  await assertConfiguredPath(parsed.main, entrypoint);
+  if (migrationsDirectory !== undefined) {
+    await assertConfiguredPath(parsed.d1_databases?.[0]?.migrations_dir, migrationsDirectory);
+  }
+}
+
+async function verifyRuntimeConfig(configPath, rendered, artifactPaths) {
   let parsed;
   try {
     parsed = JSON.parse(await readFile(configPath, 'utf8'));
@@ -105,6 +143,7 @@ async function verifyRuntimeConfig(configPath, rendered) {
   }
   try {
     if (canonicalJson(parsed) !== canonicalJson(rendered.config)) throw new ProvisioningError('candidate_config_mismatch', 'verify-config');
+    await verifyArtifactConfigPaths(configPath, parsed, artifactPaths);
   } catch (error) {
     if (error instanceof ProvisioningError) throw error;
     throw new ProvisioningError('candidate_config_invalid', 'verify-config');
@@ -230,7 +269,10 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
     runtimeBootstrapConfigPath = typeof prepared === 'string' ? prepared : prepared?.path;
   }
   if (typeof runtimeBootstrapConfigPath !== 'string' || runtimeBootstrapConfigPath.length === 0) throw new ProvisioningError('config_path_required', 'prepare-bootstrap-config');
-  await verifyRuntimeConfig(runtimeBootstrapConfigPath, bootstrap);
+  await verifyRuntimeConfig(runtimeBootstrapConfigPath, bootstrap, {
+    sourceRoot,
+    entrypoint: normalizedManifest.worker.entrypoint,
+  });
   await ensureCapabilities(provider, normalizedManifest, 'capabilities', runtimeBootstrapConfigPath);
   const inventory = await provider.inventory({ workerName: ledger?.created.worker?.name || generatedNames.worker.name, configPath: runtimeBootstrapConfigPath });
 
@@ -288,7 +330,11 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
     if (typeof runtimeConfigPath !== 'string' || runtimeConfigPath.length === 0) throw new ProvisioningError('config_path_required', 'prepare-config');
   }
   if (typeof runtimeConfigPath !== 'string' || runtimeConfigPath.length === 0) throw new ProvisioningError('config_path_required', 'prepare-config');
-  await verifyRuntimeConfig(runtimeConfigPath, rendered);
+  await verifyRuntimeConfig(runtimeConfigPath, rendered, {
+    sourceRoot,
+    entrypoint: normalizedManifest.worker.entrypoint,
+    migrationsDirectory: normalizedManifest.migrations.directory,
+  });
   ledger = updateLedger(ledger, { config: { digest: rendered.digest }, state: 'provisioning' }, now(clock));
   await save(ledgerStore, ledger);
 
@@ -519,9 +565,25 @@ export async function rollback({ ledger, provider, ledgerStore, configPath, cloc
     return next;
   }
 
+  if (!next.created.worker && pendingCreateIntent(next, 'worker')) {
+    next = rollbackAction(next, { resource: 'worker', state: 'ownership_unproven', reason: 'create result was not durably recorded' }, clock);
+    next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
+    await save(ledgerStore, next);
+    return next;
+  }
+
   for (const kind of ['vectorize', 'd1']) {
     const owned = next.created[kind];
-    if (!owned || owned.createdByTransaction !== true) continue;
+    if (!owned) {
+      if (pendingCreateIntent(next, kind)) {
+        next = rollbackAction(next, { resource: kind, state: 'ownership_unproven', reason: 'create result was not durably recorded' }, clock);
+        next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
+        await save(ledgerStore, next);
+        return next;
+      }
+      continue;
+    }
+    if (owned.createdByTransaction !== true) continue;
     if (findNamed(next.preExisting?.[kind], owned.name)) {
       next = rollbackAction(next, { resource: kind, name: owned.name, state: 'pre_existing_resource' }, clock);
       next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
@@ -535,6 +597,13 @@ export async function rollback({ ledger, provider, ledgerStore, configPath, cloc
       return next;
     }
     const current = findNamed(inventory[kind], owned.name);
+    const sameProviderId = (inventory[kind] || []).find((resource) => resource?.providerId === owned.providerId);
+    if (!current && sameProviderId) {
+      next = rollbackAction(next, { resource: kind, name: owned.name, providerId: owned.providerId, state: 'ownership_mismatch' }, clock);
+      next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
+      await save(ledgerStore, next);
+      return next;
+    }
     if (!current) {
       next = rollbackAction(next, { resource: kind, name: owned.name, state: 'already_absent' }, clock);
       await save(ledgerStore, next);

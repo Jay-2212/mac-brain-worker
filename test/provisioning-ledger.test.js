@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { createCandidate } from '../provisioning/contract.js';
 import {
   createLedger,
   loadLedger,
@@ -118,6 +119,24 @@ describe('nonsecret transaction ledger', () => {
       status: 'started',
       resource: { content: 'raw provider body', credential: 'secret-value' },
     })).toThrow(/nonsecret|content|credential/i);
+  });
+
+  it('rejects arbitrary nested candidate fields from ledger state', () => {
+    const ledger = createLedger({ transactionId: 'tx-ledger-candidate', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY, now: '2026-08-14T12:00:00.000Z' });
+    const candidate = createCandidate({
+      manifest: MANIFEST,
+      transactionId: 'tx-ledger-candidate',
+      accountId: ACCOUNT.accountId,
+      resources: {
+        worker: { kind: 'worker', name: 'meridian-core-tx-ledger-candidate', providerId: 'meridian-core-tx-ledger-candidate', createdByTransaction: true },
+        d1: { kind: 'd1', name: 'meridian-d1-tx-ledger-candidate', providerId: 'd1-meridian-d1-tx-ledger-candidate', createdByTransaction: true },
+        vectorize: { kind: 'vectorize', name: 'meridian-index-tx-ledger-candidate', providerId: 'meridian-index-tx-ledger-candidate', dimensions: 768, metric: 'cosine', createdByTransaction: true },
+      },
+      configDigest: `sha256:${'b'.repeat(64)}`,
+      deployment: { workerName: 'meridian-core-tx-ledger-candidate', versionId: 'dddddddd-1234-5678-9abc-eeeeeeeeeeee' },
+    });
+
+    expect(() => updateLedger(ledger, { candidate: { ...candidate, artifact: { ...candidate.artifact, oauthToken: 'raw-token' } } })).toThrow(/candidate|oauthToken|allowed/i);
   });
 });
 

@@ -201,7 +201,7 @@ function options(provider, store, transactionId = 'tx-provision-001', extra = {}
     provider,
     ledgerStore: store,
     configPath: async ({ text }) => {
-      const root = await mkdtemp(join(tmpdir(), 'meridian-provision-config-'));
+      const root = await mkdtemp(join(ARTIFACT_ROOT, '.meridian-phase5b-test-'));
       temporaryConfigRoots.push(root);
       const path = join(root, 'wrangler.jsonc');
       await writeFile(path, text);
@@ -363,6 +363,23 @@ describe('transactional provisioning', () => {
     expect(provider.calls).not.toContain('upload');
   });
 
+  it('fails closed when a generated runtime config resolves outside the hashed artifact root', async () => {
+    const provider = new FakeProvider();
+    const store = memoryStore();
+    const outsideRoot = await mkdtemp(join(tmpdir(), 'meridian-config-outside-'));
+    temporaryConfigRoots.push(outsideRoot);
+    const resultOptions = options(provider, store, 'tx-config-outside-artifact-001', {
+      configPath: async ({ text }) => {
+        const path = join(outsideRoot, 'wrangler.jsonc');
+        await writeFile(path, text);
+        return path;
+      },
+    });
+
+    await expect(provision(resultOptions)).rejects.toMatchObject({ code: 'candidate_config_path_invalid' });
+    expect(provider.calls).not.toContain('capabilities');
+  });
+
   it('re-stages an ephemeral secret after a migration failure before upload when the provider attests retry safety', async () => {
     const provider = new FakeProvider({ failAt: 'migration', migrationRetrySafe: true });
     const store = memoryStore();
@@ -509,6 +526,20 @@ describe('ownership-safe rollback', () => {
     expect(rolledBack.rollback.actions).toEqual([expect.objectContaining({ resource: 'vectorize', state: 'delete_unverified' })]);
   });
 
+  it('blocks rollback when an owned provider ID is already present under another name', async () => {
+    const provider = new FakeProvider();
+    const store = memoryStore();
+    const result = await provision(options(provider, store, 'tx-rollback-id-moved'));
+    const vector = provider.resources.vectorize[0];
+    vector.name = 'replacement-index';
+
+    const rolledBack = await rollback({ ledger: result.ledger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+
+    expect(rolledBack.rollback.state).toBe('blocked');
+    expect(rolledBack.rollback.actions).toEqual([expect.objectContaining({ resource: 'vectorize', state: 'ownership_mismatch' })]);
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'delete-vectorize')).toBe(false);
+  });
+
   it('blocks rollback when the provider identifier no longer matches', async () => {
     const transactionId = 'tx-rollback-002';
     const names = materializeResourceNames(MANIFEST, transactionId);
@@ -553,5 +584,32 @@ describe('ownership-safe rollback', () => {
     expect(result.rollback.state).toBe('blocked');
     expect(result.rollback.actions).toEqual([expect.objectContaining({ resource: 'd1', state: 'ownership_unproven' })]);
     expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'delete-d1')).toBe(false);
+  });
+
+  it('blocks rollback when a create intent has no durable provider result', async () => {
+    const transactionId = 'tx-rollback-unresolved-create';
+    const names = materializeResourceNames(MANIFEST, transactionId);
+    const provider = new FakeProvider();
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+    const pendingLedger = recordMutation(ledger, { operation: 'create-d1', status: 'started', resource: { name: names.d1.name } }, '2026-08-14T12:00:01.000Z');
+    const store = memoryStore();
+
+    const result = await rollback({ ledger: pendingLedger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+
+    expect(result.rollback.state).toBe('blocked');
+    expect(result.rollback.actions).toEqual([expect.objectContaining({ resource: 'd1', state: 'ownership_unproven' })]);
+  });
+
+  it('blocks rollback when a Worker reservation intent has no durable provider result', async () => {
+    const transactionId = 'tx-rollback-unresolved-worker';
+    const provider = new FakeProvider();
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+    const pendingLedger = recordMutation(ledger, { operation: 'create-worker', status: 'started', resource: { name: materializeResourceNames(MANIFEST, transactionId).worker.name } }, '2026-08-14T12:00:01.000Z');
+    const store = memoryStore();
+
+    const result = await rollback({ ledger: pendingLedger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+
+    expect(result.rollback.state).toBe('blocked');
+    expect(result.rollback.actions).toEqual([expect.objectContaining({ resource: 'worker', state: 'ownership_unproven' })]);
   });
 });

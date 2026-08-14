@@ -1,6 +1,6 @@
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { canonicalJson, sha256Text, validateReleaseManifest } from './contract.js';
+import { CANDIDATE_KIND, CONTRACT_VERSION, canonicalJson, sha256Text, validateReleaseManifest, verifyCandidate } from './contract.js';
 
 export const LEDGER_VERSION = 1;
 
@@ -29,6 +29,8 @@ const FORBIDDEN_KEYS = new Set([
 ]);
 const LEDGER_KEYS = new Set(['ledgerVersion', 'transactionId', 'startedAt', 'updatedAt', 'state', 'account', 'manifest', 'preExisting', 'created', 'mutations', 'candidate', 'deployment', 'migrations', 'validation', 'secret', 'failure', 'rollback', 'config', 'integrityDigest']);
 const RESOURCE_KEYS = new Set(['kind', 'name', 'providerId', 'createdByTransaction', 'dimensions', 'metric', 'workerName', 'versionId', 'databaseName', 'reason']);
+const CANDIDATE_KEYS = new Set(['kind', 'candidateVersion', 'transactionId', 'accountId', 'manifest', 'resources', 'deployment', 'artifact']);
+const CANDIDATE_RESOURCE_KEYS = new Set(['kind', 'name', 'providerId', 'createdByTransaction', 'dimensions', 'metric']);
 const MUTATION_KEYS = new Set(['operation', 'status', 'resource', 'reason', 'recordedAt']);
 const ROLLBACK_ACTION_KEYS = new Set(['resource', 'name', 'providerId', 'state', 'reason']);
 const LEDGER_STATES = new Set(['planned', 'provisioning', 'failed', 'validated', 'candidate_deployed', 'rolled_back']);
@@ -133,6 +135,42 @@ function assertValidationShape(ledger) {
   normalizeValidationChecks(validation.checks);
 }
 
+function assertCandidateShape(candidate, ledger) {
+  if (candidate === null || candidate === undefined) return;
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) throw new Error('ledger.candidate must be an object');
+  assertOnlyKeys(candidate, CANDIDATE_KEYS, 'ledger.candidate');
+  if (candidate.kind !== CANDIDATE_KIND || candidate.candidateVersion !== CONTRACT_VERSION) throw new Error('ledger.candidate kind or version is invalid');
+  if (candidate.transactionId !== ledger.transactionId || candidate.accountId !== ledger.account.accountId) throw new Error('ledger.candidate identity is invalid');
+  if (canonicalJson(candidate.manifest) !== canonicalJson(ledger.manifest)) throw new Error('ledger.candidate manifest is invalid');
+  if (!candidate.resources || typeof candidate.resources !== 'object' || Array.isArray(candidate.resources)) throw new Error('ledger.candidate.resources is invalid');
+  assertOnlyKeys(candidate.resources, new Set(['worker', 'd1', 'vectorize']), 'ledger.candidate.resources');
+  for (const kind of ['worker', 'd1', 'vectorize']) {
+    const resource = candidate.resources[kind];
+    if (!resource || typeof resource !== 'object' || Array.isArray(resource)) throw new Error(`ledger.candidate.resources.${kind} is invalid`);
+    assertOnlyKeys(resource, CANDIDATE_RESOURCE_KEYS, `ledger.candidate.resources.${kind}`);
+    assertResourceShape(resource, `ledger.candidate.resources.${kind}`);
+    if (!ledger.created[kind]) throw new Error(`ledger.candidate.resources.${kind} has no recorded resource`);
+  }
+  if (!ledger.deployment || ledger.deployment.state !== 'deployed') throw new Error('ledger.candidate deployment is not final');
+  if (!ledger.config) throw new Error('ledger.candidate config is not recorded');
+  if (!candidate.deployment || typeof candidate.deployment !== 'object' || Array.isArray(candidate.deployment)) throw new Error('ledger.candidate.deployment is invalid');
+  assertOnlyKeys(candidate.deployment, new Set(['workerName', 'versionId']), 'ledger.candidate.deployment');
+  if (!candidate.artifact || typeof candidate.artifact !== 'object' || Array.isArray(candidate.artifact)) throw new Error('ledger.candidate.artifact is invalid');
+  assertOnlyKeys(candidate.artifact, new Set(['sourceDigest', 'configDigest', 'candidateDigest']), 'ledger.candidate.artifact');
+  try {
+    verifyCandidate(candidate, {
+      transactionId: ledger.transactionId,
+      accountId: ledger.account.accountId,
+      sourceDigest: ledger.manifest.artifact.sourceDigest,
+      configDigest: ledger.config.digest,
+      resources: ledger.created,
+      deployment: { workerName: ledger.deployment.workerName, versionId: ledger.deployment.versionId },
+    });
+  } catch {
+    throw new Error('ledger.candidate does not verify');
+  }
+}
+
 function assertLedgerShape(ledger) {
   if (!ledger || typeof ledger !== 'object' || Array.isArray(ledger)) throw new Error('ledger must be an object');
   assertOnlyKeys(ledger, LEDGER_KEYS, 'ledger');
@@ -186,6 +224,7 @@ function assertLedgerShape(ledger) {
     assertOnlyKeys(ledger.config, new Set(['digest']), 'ledger.config');
     assertSafeText(ledger.config.digest, 'ledger.config.digest');
   }
+  assertCandidateShape(ledger.candidate, ledger);
   if (typeof ledger.integrityDigest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(ledger.integrityDigest)) throw new Error('ledger.integrityDigest is invalid');
 }
 
