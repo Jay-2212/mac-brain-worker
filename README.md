@@ -25,6 +25,30 @@ Telegram webhook configuration, or Telegram message logs. The historical
 Telegram webhook and `BrainQueryWorkflow` remain in the repository for later
 Phase 6 work, but they are outside the Core build and deployment path.
 
+## Optional one-shot indexer
+
+Meridian ships the canonical optional indexer under [`src/indexer/`](src/indexer/).
+Its immutable protocol is documented in
+[`docs/phase5/INDEXER_PROTOCOL.md`](docs/phase5/INDEXER_PROTOCOL.md). The process
+accepts explicit local source selections, keeps absolute roots local, sends only
+opaque source IDs and relative paths to Core, emits structured progress, and
+uses Core's begin → ingest → commit reconciliation flow. Mac Orchestrator owns
+installation, configuration, scheduling, and lifecycle; it must not duplicate
+the indexer or add its dependencies to the base runtime.
+
+Invoke it as a one-shot process with JSON on stdin and `MERIDIAN_CORE_TOKEN`
+supplied through the process environment:
+
+```bash
+MERIDIAN_CORE_TOKEN='<local-secret>' npm run indexer < invocation.json
+```
+
+The invocation must contain explicit `sources` with `sourceId`, a local-only
+`rootPath`, and nonempty relative `paths`; there is no default scan of a home
+directory. Persisted state is optional but should be an explicit local state
+file for retry and unchanged-content detection. Progress and error output never
+includes the token, absolute root, document text, vectors, or raw provider body.
+
 Core owns the `@cf/baai/bge-base-en-v1.5` embedding contract: 768 dimensions
 with cosine similarity. Its versioned API is `1.0.0`, and its schema version
 is `2`. The machine-readable compatibility source is
@@ -116,6 +140,7 @@ npm ci
 npm test
 npm run typecheck
 npm run dry-run
+node scripts/provision.mjs --core-manifest --source-root <core-artifact-root>
 git diff --check
 ```
 

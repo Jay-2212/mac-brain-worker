@@ -1,0 +1,232 @@
+import {
+  MAX_CHUNK_TEXT_LENGTH,
+  MAX_GENERATION_LENGTH,
+  MAX_RELATIVE_PATH_LENGTH,
+  MAX_SOURCE_ID_LENGTH,
+} from '../core/contract.js';
+
+export const INDEXER_PROTOCOL_VERSION = '1.0.0';
+
+export const CORE_ENDPOINTS = Object.freeze({
+  reconcile: '/api/v1/sources/reconcile',
+  ingest: '/api/v1/ingest',
+  search: '/api/v1/search',
+  deleteSource: '/api/v1/sources/delete',
+  cleanup: '/api/v1/cleanup',
+});
+
+const SAFE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const SAFE_METADATA = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const ACTIONS = new Set(['begin', 'commit', 'cancel']);
+const SKIP_CODES = new Set(['unsupported', 'encrypted', 'oversized', 'permission_denied', 'symlink_unsupported', 'invalid_utf8', 'unavailable']);
+const PROGRESS_STATUSES = new Set(['completed', 'partial_failure', 'cancelled', 'reconciliation_required']);
+const COUNT_KEYS = ['discovered', 'unchanged', 'committed', 'skipped', 'failed', 'cancelled', 'reconciliation_required'];
+const MAX_PROGRESS_COUNT = 1_000_000_000;
+const EVENT_FIELDS = Object.freeze({
+  run_started: ['protocol_version', 'type'],
+  run_finished: ['protocol_version', 'type', 'status', 'counts'],
+  file_started: ['protocol_version', 'type', 'source_id', 'relative_path'],
+  file_unchanged: ['protocol_version', 'type', 'source_id', 'relative_path'],
+  file_skipped: ['protocol_version', 'type', 'source_id', 'relative_path', 'code'],
+  source_started: ['protocol_version', 'type', 'source_id', 'relative_path', 'generation', 'expected_chunks'],
+  chunk_uploaded: ['protocol_version', 'type', 'source_id', 'relative_path', 'generation', 'uploaded_chunks', 'total_chunks'],
+  source_committed: ['protocol_version', 'type', 'source_id', 'relative_path', 'generation'],
+  source_failed: ['protocol_version', 'type', 'source_id', 'relative_path', 'generation', 'code'],
+  source_cancelled: ['protocol_version', 'type', 'source_id', 'relative_path', 'generation'],
+});
+
+export class IndexerProtocolError extends Error {
+  constructor(message, code = 'invalid_protocol') {
+    super(message);
+    this.name = 'IndexerProtocolError';
+    this.code = code;
+  }
+}
+
+function invalid(message) {
+  throw new IndexerProtocolError(message);
+}
+
+function objectInput(value, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) invalid(`${label} must be an object`);
+  return value;
+}
+
+function token(value, label, maxLength) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > maxLength || !SAFE_TOKEN.test(value)) {
+    invalid(`${label} is invalid`);
+  }
+  return value;
+}
+
+export function validateSourceId(value) {
+  return token(value, 'source ID', MAX_SOURCE_ID_LENGTH);
+}
+
+export function validateGeneration(value) {
+  return token(value, 'generation', MAX_GENERATION_LENGTH);
+}
+
+export function validateRelativePath(value) {
+  if (
+    typeof value !== 'string'
+    || value.length === 0
+    || value.length > MAX_RELATIVE_PATH_LENGTH
+    || value.includes('\\')
+    || value.includes('\u0000')
+    || value.startsWith('/')
+    || value.startsWith('~')
+    || /^[A-Za-z]:/.test(value)
+    || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(value)
+    || value.startsWith('./')
+    || value.endsWith('/')
+    || value.includes('//')
+    || value.split('/').some((segment) => segment === '.' || segment === '..')
+  ) {
+    invalid('relative path is invalid');
+  }
+  return value;
+}
+
+function optionalMetadata(value, label) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string' || value.length === 0 || value.length > 256 || !SAFE_METADATA.test(value)) invalid(`${label} is invalid`);
+  return value;
+}
+
+function optionalDisplayName(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string' || value.length === 0 || value.length > 255 || value.includes('/') || value.includes('\\') || value.includes('\u0000') || value === '.' || value === '..') invalid('display name is invalid');
+  return value;
+}
+
+function expectedChunks(value) {
+  if (!Number.isSafeInteger(value) || value < 0) invalid('expected chunk count is invalid');
+  return value;
+}
+
+function coreIdentity(input) {
+  const value = objectInput(input, 'request');
+  return {
+    source_id: validateSourceId(value.sourceId ?? value.source_id),
+    generation: validateGeneration(value.generation),
+  };
+}
+
+export function createBeginRequest(input) {
+  const value = objectInput(input, 'begin request');
+  const body = {
+    action: 'begin',
+    ...coreIdentity(value),
+    relative_path: validateRelativePath(value.relativePath ?? value.relative_path),
+    expected_chunks: expectedChunks(value.expectedChunks ?? value.expected_chunks),
+  };
+  const optional = [
+    ['display_name', value.displayName ?? value.display_name, 'display name'],
+    ['modified_at', value.modifiedAt ?? value.modified_at, 'modified metadata'],
+    ['content_hash', value.contentHash ?? value.content_hash, 'content hash'],
+  ];
+  for (const [key, raw, label] of optional) {
+    const normalized = key === 'display_name' ? optionalDisplayName(raw) : optionalMetadata(raw, label);
+    if (normalized !== undefined) body[key] = normalized;
+  }
+  return body;
+}
+
+export function createIngestRequest(input) {
+  const value = objectInput(input, 'ingest request');
+  const chunks = value.chunks;
+  if (!Array.isArray(chunks) || chunks.length === 0 || chunks.length > 200) invalid('chunks are invalid');
+  const normalized = chunks.map((chunk) => {
+    objectInput(chunk, 'chunk');
+    if (!Number.isSafeInteger(chunk.ordinal) || chunk.ordinal < 0) invalid('chunk ordinal is invalid');
+    if (typeof chunk.text !== 'string' || chunk.text.length === 0 || chunk.text.length > MAX_CHUNK_TEXT_LENGTH || chunk.text.includes('\u0000')) invalid('chunk text is invalid');
+    return { ordinal: chunk.ordinal, text: chunk.text };
+  });
+  return { ...coreIdentity(value), chunks: normalized };
+}
+
+function createActionRequest(action, input) {
+  if (!ACTIONS.has(action)) invalid('reconciliation action is invalid');
+  return { action, ...coreIdentity(objectInput(input, `${action} request`)) };
+}
+
+export function createCommitRequest(input) {
+  return createActionRequest('commit', input);
+}
+
+export function createCancelRequest(input) {
+  return createActionRequest('cancel', input);
+}
+
+export function createSearchRequest({ query, topK = 10, top_k: topKSnake } = {}) {
+  const value = query;
+  const limit = topKSnake ?? topK;
+  if (typeof value !== 'string' || value.length === 0 || value.length > 2_000 || value.includes('\u0000') || value.startsWith('/') || value.includes('\\') || /^[A-Za-z]:[\\/]/.test(value) || /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(value) || value.split('/').some((segment) => segment === '.' || segment === '..') || /(?:^|\s)\/(?:Users|tmp|private|var|etc)(?:\/|\s|$)/i.test(value)) invalid('query is invalid');
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) invalid('top_k is invalid');
+  return { query: value, top_k: limit };
+}
+
+export function createDeleteSourceRequest({ sourceId, source_id: sourceIdSnake } = {}) {
+  return { source_id: validateSourceId(sourceIdSnake ?? sourceId) };
+}
+
+export function createCleanupRequest({ limit = 100 } = {}) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1_000) invalid('cleanup limit is invalid');
+  return { limit };
+}
+
+function safeJsonCheck(value) {
+  if (typeof value === 'string' && (value.includes('\u0000') || value.startsWith('/') || value.startsWith('~') || value.includes('file://') || /^[A-Za-z]:[\\/]/.test(value))) invalid('protocol value contains a local path');
+  if (Array.isArray(value)) value.forEach(safeJsonCheck);
+  else if (value && typeof value === 'object') Object.values(value).forEach(safeJsonCheck);
+}
+
+export function validateProgressEvent(input) {
+  const value = objectInput(input, 'progress event');
+  if (!EVENT_FIELDS[value.type]) invalid('progress event type is invalid');
+  const allowed = new Set(EVENT_FIELDS[value.type]);
+  const unknown = Object.keys(value).find((key) => !allowed.has(key));
+  if (unknown) invalid(`progress event contains unknown field ${unknown}`);
+  for (const field of EVENT_FIELDS[value.type]) {
+    if (value[field] === undefined) invalid(`progress event is missing ${field}`);
+  }
+  if (value.protocol_version !== INDEXER_PROTOCOL_VERSION) invalid('progress protocol version is invalid');
+  if (value.source_id !== undefined) validateSourceId(value.source_id);
+  if (value.relative_path !== undefined) validateRelativePath(value.relative_path);
+  if (value.generation !== undefined) validateGeneration(value.generation);
+  if (value.code !== undefined && !SKIP_CODES.has(value.code) && !['remote_failed', 'index_failed', 'state_reconciliation_required', 'cancelled'].includes(value.code)) invalid('progress code is invalid');
+  for (const key of ['expected_chunks', 'uploaded_chunks', 'total_chunks']) {
+    if (value[key] !== undefined && (!Number.isSafeInteger(value[key]) || value[key] < 0 || value[key] > MAX_PROGRESS_COUNT)) invalid('progress count is invalid');
+  }
+  if (value.status !== undefined && !PROGRESS_STATUSES.has(value.status)) invalid('progress status is invalid');
+  if (value.type === 'run_finished') {
+    if (!value.counts || typeof value.counts !== 'object' || Array.isArray(value.counts)) invalid('progress counts are invalid');
+    const unknownCount = Object.keys(value.counts).find((key) => !COUNT_KEYS.includes(key));
+    if (unknownCount) invalid('progress counts contain unknown fields');
+    if (Object.keys(value.counts).length !== COUNT_KEYS.length || COUNT_KEYS.some((key) => !Number.isSafeInteger(value.counts[key]) || value.counts[key] < 0 || value.counts[key] > MAX_PROGRESS_COUNT)) invalid('progress counts are invalid');
+    if (value.counts.unchanged + value.counts.committed + value.counts.skipped + value.counts.failed + value.counts.cancelled + value.counts.reconciliation_required > value.counts.discovered) invalid('progress counts are inconsistent');
+  }
+  if (value.type === 'chunk_uploaded' && value.uploaded_chunks > value.total_chunks) invalid('uploaded chunk count exceeds total');
+  safeJsonCheck(value);
+  return value;
+}
+
+export function createProgressEvent(input) {
+  const value = objectInput(input, 'progress event');
+  const event = { protocol_version: INDEXER_PROTOCOL_VERSION, type: value.type };
+  for (const [key, sourceKey] of [
+    ['source_id', 'sourceId'],
+    ['relative_path', 'relativePath'],
+    ['generation', 'generation'],
+    ['expected_chunks', 'expectedChunks'],
+    ['uploaded_chunks', 'uploadedChunks'],
+    ['total_chunks', 'totalChunks'],
+    ['code', 'code'],
+    ['status', 'status'],
+    ['counts', 'counts'],
+  ]) {
+    if (value[sourceKey] !== undefined) event[key] = value[sourceKey];
+  }
+  return validateProgressEvent(event);
+}

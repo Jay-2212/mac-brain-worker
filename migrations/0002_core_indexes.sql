@@ -1,5 +1,5 @@
 -- Core query indexes. This migration is additive and does not depend on Wave-0
--- Telegram or document tables.
+-- Legacy or document tables.
 
 CREATE INDEX IF NOT EXISTS idx_sources_active_generation
   ON sources(active_generation, status);

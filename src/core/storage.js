@@ -93,7 +93,7 @@ export function createCoreStore(env) {
       value.sourceId, value.generation,
     ).first();
     if (!version) fail('VERSION_NOT_FOUND', 'Generation was not found.', 404);
-    if (version.state !== 'staging') fail('VERSION_NOT_STAGING', 'Generation is not staging.');
+    if (version.state !== 'staging' && version.state !== 'active') fail('VERSION_NOT_STAGING', 'Generation is not staging.');
 
     let inserted = 0;
     let repeated = 0;
@@ -119,6 +119,7 @@ export function createCoreStore(env) {
         }
         continue;
       }
+      if (version.state === 'active') fail('VERSION_NOT_STAGING', 'Active generation cannot accept new chunks.');
       const vectorId = await deriveVectorId(value.sourceId, value.generation, chunk.ordinal);
       await query(db,
         `INSERT INTO document_chunks
@@ -166,6 +167,10 @@ export function createCoreStore(env) {
   async function commitVersion(input) {
     const value = validateCommitInput(input);
     const progress = await getVersionProgress(value.sourceId, value.generation);
+    if (progress.state === 'active') {
+      assertCompleteGeneration(progress);
+      return { sourceId: value.sourceId, generation: value.generation, previousGeneration: null, state: 'active' };
+    }
     if (progress.state !== 'staging') fail('VERSION_NOT_STAGING', 'Generation is not staging.');
     assertCompleteGeneration(progress);
     const source = await query(db,

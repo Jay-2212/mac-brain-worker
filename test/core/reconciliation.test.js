@@ -132,6 +132,18 @@ describe('staged Core generations', () => {
     expect(state.versions.get(key('source-123', 'generation-a')).committed_at).toBe('mock-committed-at');
   });
 
+  it('replays an already active generation safely after a remote commit acknowledgement is lost', async () => {
+    const { env } = createCoreMockEnv();
+    const store = createCoreStore(env);
+    const input = beginInput('generation-replay');
+    await store.beginVersion(input);
+    await store.appendChunks({ source_id: 'source-123', generation: 'generation-replay', chunks: readyChunks() });
+    await store.commitVersion({ source_id: 'source-123', generation: 'generation-replay' });
+
+    await expect(store.appendChunks({ source_id: 'source-123', generation: 'generation-replay', chunks: readyChunks() })).resolves.toMatchObject({ repeated: 2, inserted: 0 });
+    await expect(store.commitVersion({ source_id: 'source-123', generation: 'generation-replay' })).resolves.toMatchObject({ state: 'active', generation: 'generation-replay' });
+  });
+
   it('treats a repeated identical chunk as idempotent', async () => {
     const { env } = createCoreMockEnv();
     const store = createCoreStore(env);

@@ -1,6 +1,7 @@
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { CANDIDATE_KIND, CONTRACT_VERSION, canonicalJson, sha256Text, validateReleaseManifest, verifyCandidate } from './contract.js';
+import { validateTransactionId } from './contract.js';
 
 export const LEDGER_VERSION = 1;
 
@@ -254,7 +255,7 @@ function assertNonsecret(value, sensitiveValues = [], field = 'ledger') {
 }
 
 export function createLedger({ transactionId, manifest, account, inventory, now = new Date() }) {
-  if (typeof transactionId !== 'string' || transactionId.length === 0) throw new Error('transactionId is required');
+  validateTransactionId(transactionId);
   const normalizedManifest = validateReleaseManifest(manifest);
   if (!account || typeof account.profile !== 'string' || !/^[0-9a-f]{32}$/i.test(account.accountId || '')) {
     throw new Error('account profile and nonsecret accountId are required');

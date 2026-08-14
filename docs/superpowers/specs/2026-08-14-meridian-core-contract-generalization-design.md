@@ -59,7 +59,19 @@ The Wave-0 upgrade path runs those migrations against the existing database with
 
 ## Downstream indexer assumptions
 
-The canonical Mac indexer must keep absolute source-folder state local and send only `source_id`, canonical `relative_path`, safe metadata, deterministic `generation`, expected chunk count, and ordered chunk text. It should report `begin`, chunk progress, `commit`, `cancel`, retries, and rebuilds using the endpoint operations above. A failed append or commit is retried with the same generation; a rebuild uses a new generation. It must not log or transmit the absolute selected folder path.
+The canonical Meridian one-shot indexer is documented in
+[`docs/phase5/INDEXER_PROTOCOL.md`](../../phase5/INDEXER_PROTOCOL.md) and is
+implemented under `src/indexer/`. Mac Orchestrator owns installation,
+configuration, scheduling, and lifecycle; it must not duplicate the indexer or
+add its dependencies to the base runtime. The indexer keeps absolute
+source-folder state local and sends only `source_id`, canonical `relative_path`,
+safe metadata, deterministic `generation`, expected chunk count, and ordered
+chunk text. Stable source IDs are derived from the opaque source scope and
+relative path, so changing a selection from one file to several does not
+orphan or duplicate the first file's generation. Remote commit followed by
+local state-write failure returns an explicit reconciliation-required result;
+deterministic retry reuses the same generation. It must not log or transmit the
+absolute selected folder path.
 
 ## Validation commands
 

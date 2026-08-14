@@ -11,8 +11,11 @@
   "scripts": {
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "node --check src/core/*.js && node --check src/index.js && node --check src/handlers.js && node --check scripts/*.mjs",
+    "typecheck": "node --check src/core/*.js && node --check src/indexer/*.js && node --check src/index.js && node --check src/handlers.js && node --check scripts/*.mjs",
     "dry-run": "wrangler deploy --dry-run --outdir=dist",
+    "indexer": "node scripts/indexer.mjs",
+    "core-artifact": "node scripts/core-artifact.mjs",
+    "dry-run:core-artifact": "node scripts/candidate-dry-run.mjs",
     "dev": "wrangler dev",
     "smoke:live": "node scripts/live-smoke.mjs",
     "provision": "node scripts/provision.mjs"

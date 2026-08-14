@@ -1,0 +1,52 @@
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  chunkText,
+  discoverFiles,
+  readIndexableFile,
+} from '../src/indexer/files.js';
+
+const roots = [];
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+describe('Meridian indexer local file layer', () => {
+  it('requires explicit selections and discovers deterministic relative paths', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    await mkdir(join(root, 'notes'), { recursive: true });
+    await writeFile(join(root, 'notes/b.md'), 'b');
+    await writeFile(join(root, 'notes/a.md'), 'a');
+
+    const files = await discoverFiles({ rootPath: root, paths: ['notes'] });
+    expect(files.map((file) => file.relativePath)).toEqual(['notes/a.md', 'notes/b.md']);
+    await expect(discoverFiles({ rootPath: root, paths: [] })).rejects.toThrow(/explicit|selection/i);
+    await expect(discoverFiles({ rootPath: root, paths: ['../outside'] })).rejects.toThrow(/relative|path/i);
+  });
+
+  it('chunks deterministically and reports unsupported, oversized, encrypted, and permission skips', async () => {
+    expect(chunkText('abcdefgh', 3)).toEqual(['abc', 'def', 'gh']);
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    await writeFile(join(root, 'ok.md'), 'safe');
+    await writeFile(join(root, 'image.bin'), Buffer.from([0, 1, 2]));
+    await writeFile(join(root, 'locked.md'), 'safe');
+    await writeFile(join(root, 'secret.encrypted'), 'safe');
+
+    const files = await discoverFiles({ rootPath: root, paths: ['ok.md', 'image.bin', 'locked.md', 'secret.encrypted'] });
+    const byPath = new Map(files.map((file) => [file.relativePath, file]));
+    expect((await readIndexableFile(byPath.get('ok.md'))).content).toBe('safe');
+    expect((await readIndexableFile(byPath.get('image.bin'))).skip).toMatchObject({ code: 'unsupported' });
+    expect((await readIndexableFile(byPath.get('secret.encrypted'))).skip).toMatchObject({ code: 'encrypted' });
+    expect((await readIndexableFile(byPath.get('ok.md'), { maxBytes: 1 })).skip).toMatchObject({ code: 'oversized' });
+    const denied = await readIndexableFile(byPath.get('locked.md'), {
+      fsImpl: { stat: async () => ({ size: 4, mtimeMs: 1 }), readFile: async () => { const error = new Error('permission'); error.code = 'EACCES'; throw error; } },
+    });
+    expect(denied.skip).toMatchObject({ code: 'permission_denied' });
+    expect(JSON.stringify(denied)).not.toContain(root);
+  });
+});

@@ -6,6 +6,8 @@ import { canonicalJson, createCandidate, validateReleaseManifest, verifyCandidat
 import { createLedger, normalizeValidationChecks, recordMutation, updateLedger, verifyLedgerIntegrity } from './ledger.js';
 import { withGeneratedBearerSecret } from './secrets.js';
 import { isWorkerVersionId } from './wrangler-provider.js';
+import { assertCoreReleaseManifest } from './core-release-manifest.js';
+import { CORE_MIGRATIONS } from '../src/core/schema.js';
 
 export class ProvisioningError extends Error {
   constructor(code, operation) {
@@ -112,6 +114,17 @@ async function verifyArtifactConfigPaths(configPath, parsed, { sourceRoot, entry
     throw new ProvisioningError('candidate_config_path_invalid', 'verify-config');
   }
   if (!isPathWithin(artifactRoot, actualConfigPath)) throw new ProvisioningError('candidate_config_path_invalid', 'verify-config');
+
+  const assertArtifactPath = async (expectedRelativePath) => {
+    try {
+      const expectedPath = await realpath(resolve(artifactRoot, expectedRelativePath));
+      if (!isPathWithin(artifactRoot, expectedPath)) throw new Error('outside artifact');
+    } catch {
+      throw new ProvisioningError('candidate_config_path_invalid', 'verify-config');
+    }
+  };
+
+  await assertArtifactPath('schema.sql');
 
   const assertConfiguredPath = async (configuredPath, expectedRelativePath) => {
     if (typeof configuredPath !== 'string') throw new ProvisioningError('candidate_config_path_invalid', 'verify-config');
@@ -222,11 +235,23 @@ async function createResource({ kind, ledger, plan, inventory, provider, store, 
 }
 
 async function provisionInternalBody({ manifest, transactionId, expectedAccountId, provider, ledgerStore, configPath, bootstrapConfigPath, secretSink, validationRunner, clock, existingLedger, setSecretTransfer, sourceRoot }) {
-  const normalizedManifest = validateReleaseManifest(manifest);
+  const validatedManifest = validateReleaseManifest(manifest);
   if (typeof sourceRoot !== 'string' || sourceRoot.length === 0) throw new ProvisioningError('source_root_required', 'source-digest');
+  if (existingLedger) {
+    try {
+      verifyLedgerIntegrity(existingLedger);
+    } catch {
+      throw new ProvisioningError('ledger_integrity_invalid', 'resume');
+    }
+    if (canonicalJson(existingLedger.manifest) !== canonicalJson(validatedManifest)) throw new ProvisioningError('manifest_changed', 'resume');
+  }
+  const normalizedManifest = assertCoreReleaseManifest(validatedManifest);
   let actualDigest;
   try {
-    actualDigest = await computeArtifactDigest(sourceRoot);
+    actualDigest = await computeArtifactDigest(sourceRoot, {
+      requiredPaths: [normalizedManifest.worker.entrypoint, normalizedManifest.migrations.schemaPath, ...CORE_MIGRATIONS.map((migration) => migration.file)],
+      requiredDirectories: [normalizedManifest.migrations.directory],
+    });
   } catch {
     throw new ProvisioningError('source_digest_unavailable', 'source-digest');
   }
@@ -234,33 +259,12 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
   if (!provider || typeof provider.identify !== 'function' || typeof provider.inspectCapabilities !== 'function' || typeof provider.inventory !== 'function') {
     throw new ProvisioningError('provider_interface_invalid', 'provider');
   }
-  if (existingLedger) {
-    try {
-      verifyLedgerIntegrity(existingLedger);
-    } catch {
-      throw new ProvisioningError('ledger_integrity_invalid', 'resume');
-    }
-  }
   const identity = await provider.identify();
   if (!identity || typeof identity.accountId !== 'string' || typeof identity.profile !== 'string') throw new ProvisioningError('provider_identity_invalid', 'identify');
   if (expectedAccountId && identity.accountId.toLowerCase() !== expectedAccountId.toLowerCase()) throw new ProvisioningError('account_context_changed', 'identify');
   let ledger = existingLedger;
   if (ledger) {
-    try {
-      verifyLedgerIntegrity(ledger);
-    } catch {
-      throw new ProvisioningError('ledger_integrity_invalid', 'resume');
-    }
     if (ledger.account.accountId !== identity.accountId || ledger.account.profile !== identity.profile) throw new ProvisioningError('account_context_changed', 'resume');
-    if (canonicalJson(ledger.manifest) !== canonicalJson(normalizedManifest)) throw new ProvisioningError('manifest_changed', 'resume');
-  }
-  try {
-    await computeArtifactDigest(sourceRoot, {
-      requiredPaths: [normalizedManifest.worker.entrypoint, normalizedManifest.migrations.schemaPath],
-      requiredDirectories: [normalizedManifest.migrations.directory],
-    });
-  } catch {
-    throw new ProvisioningError('source_digest_unavailable', 'source-digest');
   }
   const effectiveTransactionId = ledger?.transactionId || transactionId;
   if (typeof effectiveTransactionId !== 'string' || effectiveTransactionId.length === 0) throw new ProvisioningError('transaction_id_required', 'transaction');
@@ -297,7 +301,7 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
   checkCollisions({ inventory, plan, ledger });
   let secretTransfer = null;
 
-  if (typeof provider.reserveWorker !== 'function') throw new ProvisioningError('worker_reservation_unsupported', 'reserve-worker');
+  if (typeof provider.reserveWorker !== 'function' || provider.atomicWorkerReservation !== true) throw new ProvisioningError('worker_reservation_unsupported', 'reserve-worker');
   const workerResult = await createResource({
     kind: 'worker', ledger, plan, inventory, provider, store: ledgerStore, clock,
     operation: 'reserve-worker', create: () => provider.reserveWorker({
@@ -560,7 +564,7 @@ export async function rollback({ ledger, provider, ledgerStore, configPath, cloc
   if (identity?.accountId !== ledger.account.accountId || identity?.profile !== ledger.account.profile) {
     throw new ProvisioningError('account_context_changed', 'rollback');
   }
-  if (ledger.rollback.state === 'rolled_back') return ledger;
+  if (ledger.rollback.state === 'rolled_back' || ledger.rollback.state === 'blocked') return ledger;
   let next = updateLedger(ledger, { rollback: { ...ledger.rollback, state: 'running' } }, now(clock));
   await save(ledgerStore, next);
   const workerName = next.created.worker?.name || materializeResourceNames(next.manifest, next.transactionId).worker.name;
@@ -668,9 +672,12 @@ export async function rollback({ ledger, provider, ledgerStore, configPath, cloc
     next = rollbackAction(next, {
       resource: 'worker',
       name: next.created.worker.name,
-      state: 'preserved',
-      reason: 'immutable Worker cleanup requires an explicit operator action',
+      state: 'ownership_unproven',
+      reason: 'Worker cleanup requires an explicit operator action and is not verified here',
     }, clock);
+    next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
+    await save(ledgerStore, next);
+    return next;
   }
   next = updateLedger(next, { state: 'rolled_back', rollback: { ...next.rollback, state: 'rolled_back' } }, now(clock));
   await save(ledgerStore, next);

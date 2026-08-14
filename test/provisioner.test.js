@@ -1,26 +1,27 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { computeArtifactDigest } from '../provisioning/artifact.js';
 import { materializeResourceNames } from '../provisioning/config.js';
 import { createLedger, recordMutation, updateLedger } from '../provisioning/ledger.js';
 import { provision, rollback } from '../provisioning/provisioner.js';
 import { TEST_VERSION_ID } from './worker-version-ids.js';
+import { materializeCoreArtifact } from '../scripts/core-artifact.mjs';
 
 const MANIFEST = {
   kind: 'meridian-release-manifest',
   manifestVersion: 1,
-  releaseVersion: '5.0.0-candidate.1',
-  apiVersion: 'core.v1',
-  schemaVersion: 'core.v1',
+  releaseVersion: '5A.1.0',
+  apiVersion: '1.0.0',
+  schemaVersion: 2,
   profile: { name: 'core', modules: ['core', 'semantic-search'] },
   workersAI: { model: '@cf/baai/bge-base-en-v1.5', vectorDimensions: 768 },
-  compatibility: { macOrchestrator: { min: '5.0.0', max: '5.x' }, migrations: { min: 0, max: 1 } },
+  compatibility: { macOrchestrator: { min: '1.0.0', max: '1.x' }, migrations: { min: 2, max: 2 } },
   worker: {
     namePrefix: 'meridian-core',
-    entrypoint: 'src/index.js',
-    compatibilityDate: '2026-08-01',
+    entrypoint: 'src/core/worker.js',
+    compatibilityDate: '2026-08-14',
     bindings: { d1: 'DB', vectorize: 'VECTOR_INDEX', ai: 'AI' },
     credentialSecretName: 'MERIDIAN_CORE_TOKEN',
   },
@@ -29,12 +30,23 @@ const MANIFEST = {
     vectorize: { namePrefix: 'meridian-index', dimensions: 768, metric: 'cosine' },
   },
   migrations: { schemaPath: 'schema.sql', directory: 'migrations' },
-  artifact: { sourceDigest: 'sha256:0b9ca6928dc3fb4d0e64981ded95c05c467fde7ffa9019dd5a7ee28fef4147dd' },
+  artifact: { sourceDigest: `sha256:${'a'.repeat(64)}` },
 };
 
 const ACCOUNT = { profile: 'meridian', accountId: 'a'.repeat(32) };
 const temporaryConfigRoots = [];
-const ARTIFACT_ROOT = new URL('./fixtures/phase5b-artifact', import.meta.url).pathname;
+let ARTIFACT_ROOT;
+
+beforeAll(async () => {
+  const root = await mkdtemp(join(tmpdir(), 'meridian-provisioning-artifact-'));
+  ARTIFACT_ROOT = join(root, 'artifact');
+  const artifact = await materializeCoreArtifact({ sourceRoot: process.cwd(), destination: ARTIFACT_ROOT });
+  MANIFEST.artifact.sourceDigest = artifact.sourceDigest;
+});
+
+afterAll(async () => {
+  if (ARTIFACT_ROOT) await rm(join(ARTIFACT_ROOT, '..'), { recursive: true, force: true });
+});
 
 afterEach(async () => {
   await Promise.all(temporaryConfigRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -50,6 +62,7 @@ class FakeProvider {
     this.vectorizeAttributesDrift = vectorizeAttributesDrift;
     this.migrationRetrySafe = migrationRetrySafe;
     this.migrationState = migrationState;
+    this.atomicWorkerReservation = atomicWorkerReservation;
     this.migrationApplied = migrationApplied;
     this.observedWorkerName = observedWorkerName;
     this.deleteNoOp = deleteNoOp;
@@ -468,11 +481,11 @@ describe('transactional provisioning', () => {
 
   it('rejects a manifest whose source digest does not match the selected artifact root', async () => {
     const root = await mkdtemp(join(tmpdir(), 'meridian-source-'));
-    await writeFile(join(root, 'index.js'), 'export default 1;\n');
-    const actualDigest = await computeArtifactDigest(root);
+    const artifact = await materializeCoreArtifact({ sourceRoot: process.cwd(), destination: join(root, 'artifact') });
+    const actualDigest = artifact.sourceDigest;
     const manifest = { ...MANIFEST, artifact: { sourceDigest: `sha256:${'b'.repeat(64)}` } };
 
-    await expect(provision({ ...options(new FakeProvider(), memoryStore(), 'tx-source-digest-001'), manifest, sourceRoot: root })).rejects.toMatchObject({ code: 'source_digest_mismatch' });
+    await expect(provision({ ...options(new FakeProvider(), memoryStore(), 'tx-source-digest-001'), manifest, sourceRoot: artifact.output })).rejects.toMatchObject({ code: 'source_digest_mismatch' });
     expect(actualDigest).not.toBe(manifest.artifact.sourceDigest);
     await rm(root, { recursive: true, force: true });
   });
@@ -487,9 +500,9 @@ describe('ownership-safe rollback', () => {
     const deleteCalls = provider.calls.filter((call) => typeof call === 'object' && call.operation.startsWith('delete-'));
     const twice = await rollback({ ledger: once, provider, ledgerStore: store, clock: () => '2026-08-14T12:02:00.000Z' });
 
-    expect(once.rollback.state).toBe('rolled_back');
+    expect(once.rollback.state).toBe('blocked');
     expect(deleteCalls).toHaveLength(2);
-    expect(twice.rollback.state).toBe('rolled_back');
+    expect(twice.rollback.state).toBe('blocked');
     expect(provider.calls.filter((call) => typeof call === 'object' && call.operation.startsWith('delete-'))).toHaveLength(2);
   });
 

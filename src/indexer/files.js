@@ -1,0 +1,175 @@
+import { createHash } from 'node:crypto';
+import { lstat, open, readdir, readFile, stat } from 'node:fs/promises';
+import { O_NOFOLLOW, O_RDONLY } from 'node:constants';
+import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { validateRelativePath } from './protocol.js';
+
+export const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024;
+export const DEFAULT_SUPPORTED_EXTENSIONS = Object.freeze([
+  '.cjs', '.css', '.csv', '.html', '.htm', '.js', '.json', '.log', '.markdown', '.md', '.mjs',
+  '.py', '.rst', '.scss', '.sh', '.sql', '.swift', '.toml', '.ts', '.tsx', '.txt', '.xml', '.yaml', '.yml', '.jsx', '.zsh',
+]);
+
+const SUPPORTED_EXTENSIONS = new Set(DEFAULT_SUPPORTED_EXTENSIONS);
+const ENCRYPTED_EXTENSIONS = new Set(['.enc', '.encrypted']);
+const DEFAULT_FS = Object.freeze({ lstat, open, readdir, readFile, stat });
+
+export class IndexerFileError extends Error {
+  constructor(code, message = code) {
+    super(message);
+    this.name = 'IndexerFileError';
+    this.code = code;
+  }
+}
+
+function skip(relativePath, code) {
+  return { kind: 'skip', relativePath, skip: { code } };
+}
+
+function relativeInside(rootPath, candidatePath) {
+  const value = relative(rootPath, candidatePath).split(sep).join('/');
+  if (!value || value === '..' || value.startsWith('../') || isAbsolute(value)) {
+    throw new IndexerFileError('path_outside_root');
+  }
+  return value;
+}
+
+function validateSelection(selection) {
+  try {
+    return validateRelativePath(selection);
+  } catch {
+    throw new IndexerFileError('invalid_selection', 'relative path selection is invalid');
+  }
+}
+
+async function walk(rootPath, currentPath, fsImpl, output) {
+  let entries;
+  try {
+    entries = await fsImpl.readdir(currentPath, { withFileTypes: true });
+  } catch (error) {
+    const relativePath = relativeInside(rootPath, currentPath);
+    if (error?.code === 'EACCES' || error?.code === 'EPERM') output.push(skip(relativePath, 'permission_denied'));
+    else throw new IndexerFileError('discovery_failed');
+    return;
+  }
+  for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+    const child = resolve(currentPath, entry.name);
+    const childRelativePath = relativeInside(rootPath, child);
+    if (entry.isSymbolicLink()) {
+      output.push(skip(childRelativePath, 'symlink_unsupported'));
+    } else if (entry.isDirectory()) {
+      await walk(rootPath, child, fsImpl, output);
+    } else if (entry.isFile()) {
+      output.push({ kind: 'file', absolutePath: child, relativePath: childRelativePath });
+    }
+  }
+}
+
+export async function discoverFiles({ rootPath, paths, fsImpl = DEFAULT_FS } = {}) {
+  if (typeof rootPath !== 'string' || !isAbsolute(rootPath)) throw new IndexerFileError('root_path_required');
+  if (!Array.isArray(paths) || paths.length === 0) throw new IndexerFileError('explicit_selection_required');
+  const root = resolve(rootPath);
+  const output = [];
+  for (const selection of paths) {
+    const relativeSelection = validateSelection(selection);
+    const candidate = resolve(root, relativeSelection);
+    const candidateRelativePath = relativeInside(root, candidate);
+    let info;
+    try {
+      info = await fsImpl.lstat(candidate);
+    } catch (error) {
+      if (error?.code === 'EACCES' || error?.code === 'EPERM') output.push(skip(candidateRelativePath, 'permission_denied'));
+      else throw new IndexerFileError('discovery_failed');
+      continue;
+    }
+    if (info.isSymbolicLink()) {
+      output.push(skip(candidateRelativePath, 'symlink_unsupported'));
+    } else if (info.isDirectory()) {
+      await walk(root, candidate, fsImpl, output);
+    } else if (info.isFile()) {
+      output.push({ kind: 'file', absolutePath: candidate, relativePath: candidateRelativePath });
+    }
+  }
+  return output.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+}
+
+function classifyExtension(relativePath) {
+  const extension = extname(relativePath).toLowerCase();
+  if (ENCRYPTED_EXTENSIONS.has(extension)) return 'encrypted';
+  if (!SUPPORTED_EXTENSIONS.has(extension)) return 'unsupported';
+  return null;
+}
+
+export async function readIndexableFile(file, { maxBytes = DEFAULT_MAX_FILE_BYTES, fsImpl = DEFAULT_FS, rootPath } = {}) {
+  if (!file || file.kind !== 'file' || typeof file.relativePath !== 'string' || typeof file.absolutePath !== 'string') {
+    throw new IndexerFileError('file_input_invalid');
+  }
+  if (rootPath !== undefined) {
+    try {
+      if (relativeInside(resolve(rootPath), resolve(file.absolutePath)) !== file.relativePath) throw new IndexerFileError('path_outside_root');
+    } catch {
+      throw new IndexerFileError('path_outside_root');
+    }
+  }
+  const extensionSkip = classifyExtension(file.relativePath);
+  if (extensionSkip) return skip(file.relativePath, extensionSkip);
+
+  let metadata;
+  try {
+    if (typeof fsImpl.lstat === 'function') {
+      const link = await fsImpl.lstat(file.absolutePath);
+      if (link.isSymbolicLink()) return skip(file.relativePath, 'symlink_unsupported');
+    }
+    metadata = await fsImpl.stat(file.absolutePath);
+  } catch (error) {
+    if (error?.code === 'EACCES' || error?.code === 'EPERM') return skip(file.relativePath, 'permission_denied');
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return skip(file.relativePath, 'unavailable');
+    throw new IndexerFileError('read_failed');
+  }
+  if (!Number.isSafeInteger(metadata.size) || metadata.size < 0 || metadata.size > maxBytes) {
+    return skip(file.relativePath, 'oversized');
+  }
+
+  let bytes;
+  let handle;
+  try {
+    if (typeof fsImpl.open === 'function') {
+      handle = await fsImpl.open(file.absolutePath, O_RDONLY | O_NOFOLLOW);
+      const opened = await handle.stat();
+      if (!Number.isSafeInteger(opened.size) || opened.size < 0 || opened.size > maxBytes) return skip(file.relativePath, 'oversized');
+      bytes = await handle.readFile();
+    } else {
+      bytes = await fsImpl.readFile(file.absolutePath);
+    }
+  } catch (error) {
+    if (error?.code === 'EACCES' || error?.code === 'EPERM') return skip(file.relativePath, 'permission_denied');
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return skip(file.relativePath, 'unavailable');
+    if (error?.code === 'ELOOP') return skip(file.relativePath, 'symlink_unsupported');
+    throw new IndexerFileError('read_failed');
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+  if (!Buffer.isBuffer(bytes) || bytes.length > maxBytes) return skip(file.relativePath, 'oversized');
+  let content;
+  try {
+    content = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  } catch {
+    return skip(file.relativePath, 'invalid_utf8');
+  }
+  const contentHash = `sha256:${createHash('sha256').update(content, 'utf8').digest('hex')}`;
+  return {
+    kind: 'file',
+    relativePath: file.relativePath,
+    content,
+    contentHash,
+    modifiedAt: String(Math.trunc(Number(metadata.mtimeMs) || 0)),
+  };
+}
+
+export function chunkText(text, maxChunkLength = 50_000) {
+  if (typeof text !== 'string' || !Number.isSafeInteger(maxChunkLength) || maxChunkLength < 1) throw new IndexerFileError('chunking_input_invalid');
+  if (text.length === 0) return [];
+  const chunks = [];
+  for (let offset = 0; offset < text.length; offset += maxChunkLength) chunks.push(text.slice(offset, offset + maxChunkLength));
+  return chunks;
+}

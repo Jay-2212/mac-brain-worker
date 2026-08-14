@@ -15,9 +15,9 @@ function validManifest(overrides = {}) {
   return {
     kind: 'meridian-release-manifest',
     manifestVersion: 1,
-    releaseVersion: '5.0.0-candidate.1',
-    apiVersion: 'core.v1',
-    schemaVersion: 'core.v1',
+    releaseVersion: '5A.1.0',
+    apiVersion: '1.0.0',
+    schemaVersion: 2,
     profile: {
       name: 'core',
       modules: ['core', 'semantic-search'],
@@ -27,13 +27,13 @@ function validManifest(overrides = {}) {
       vectorDimensions: 768,
     },
     compatibility: {
-      macOrchestrator: { min: '5.0.0', max: '5.x' },
-      migrations: { min: 0, max: 1 },
+      macOrchestrator: { min: '1.0.0', max: '1.x' },
+      migrations: { min: 2, max: 2 },
     },
     worker: {
       namePrefix: 'meridian-core',
-      entrypoint: 'src/index.js',
-      compatibilityDate: '2026-08-01',
+      entrypoint: 'src/core/worker.js',
+      compatibilityDate: '2026-08-14',
       bindings: { d1: 'DB', vectorize: 'VECTOR_INDEX', ai: 'AI' },
       credentialSecretName: 'MERIDIAN_CORE_TOKEN',
     },

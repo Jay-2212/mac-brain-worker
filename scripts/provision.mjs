@@ -7,21 +7,25 @@ import { join, resolve } from 'node:path';
 import { createWranglerProvider, createProcessRunner } from '../provisioning/wrangler-provider.js';
 import { computeArtifactDigest } from '../provisioning/artifact.js';
 import { writeCandidateConfig } from '../provisioning/config.js';
+import { CORE_RELEASE_REQUIRED_PATHS, createCoreReleaseManifest } from '../provisioning/core-release-manifest.js';
 import { loadLedger, persistLedger } from '../provisioning/ledger.js';
 import { provision, rollback } from '../provisioning/provisioner.js';
 import { writeEphemeralSecretsFile } from '../provisioning/secrets.js';
+import { validateTransactionId } from '../provisioning/contract.js';
 
 const HELP = `Meridian Phase 5B provisioning tool
 
 Usage:
   node scripts/provision.mjs --inspect [--manifest <path>] [--profile <name>] --auth-directory <path>
   node scripts/provision.mjs --artifact-digest --source-root <path>
+  node scripts/provision.mjs --core-manifest --source-root <path>
   node scripts/provision.mjs --provision --manifest <path> --source-root <path> --transaction <id> --allow-live-mutation
   node scripts/provision.mjs --rollback <ledger-path> --allow-live-mutation [--profile <name>] --auth-directory <path>
 
 Options:
   --inspect                 Read-only account, capability, and resource inspection
   --artifact-digest         Print the deterministic digest for a source/artifact root
+  --core-manifest           Print a generated Core-only B release manifest for the artifact root
   --provision               Resume or run a transaction from a release manifest
   --rollback <path>         Roll back only resources recorded as transaction-owned
   --manifest <path>         Relative or absolute local release manifest JSON path
@@ -46,6 +50,7 @@ function parseArgs(argv) {
     if (argument === '--help' || argument === '-h') result.help = true;
     else if (argument === '--inspect') result.mode = 'inspect';
     else if (argument === '--artifact-digest') result.mode = 'artifact-digest';
+    else if (argument === '--core-manifest') result.mode = 'core-manifest';
     else if (argument === '--provision') result.mode = 'provision';
     else if (argument === '--allow-live-mutation') result.allowLiveMutation = true;
     else if (argument === '--manifest' || argument === '--source-root' || argument === '--transaction' || argument === '--state' || argument === '--profile' || argument === '--auth-directory' || argument === '--account-id') {
@@ -73,6 +78,7 @@ function parseArgs(argv) {
 }
 
 function defaultStatePath(transactionId) {
+  validateTransactionId(transactionId);
   const base = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
   return join(base, 'meridian', 'provisioning', `${transactionId}.json`);
 }
@@ -136,7 +142,7 @@ async function main(argv) {
     process.stdout.write(HELP);
     return;
   }
-  if (!options.mode) throw new Error('choose --inspect, --provision, or --rollback');
+  if (!options.mode) throw new Error('choose --inspect, --artifact-digest, --core-manifest, --provision, or --rollback');
   if ((options.mode === 'provision' || options.mode === 'rollback') && !options.allowLiveMutation) {
     const error = new Error('mutation authority required');
     error.code = 'mutation_authority_required';
@@ -147,6 +153,15 @@ async function main(argv) {
   if (options.mode === 'artifact-digest') {
     if (!sourceRoot) throw new Error('--source-root is required for artifact digesting');
     process.stdout.write(`${await computeArtifactDigest(sourceRoot)}\n`);
+    return;
+  }
+  if (options.mode === 'core-manifest') {
+    if (!sourceRoot) throw new Error('--source-root is required for Core manifest generation');
+    const sourceDigest = await computeArtifactDigest(sourceRoot, {
+      requiredPaths: CORE_RELEASE_REQUIRED_PATHS,
+      requiredDirectories: ['migrations'],
+    });
+    process.stdout.write(`${JSON.stringify(createCoreReleaseManifest({ sourceDigest }), null, 2)}\n`);
     return;
   }
 

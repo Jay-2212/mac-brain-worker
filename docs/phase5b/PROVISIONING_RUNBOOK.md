@@ -20,12 +20,12 @@ From the Meridian checkout:
 
 ```sh
 npm ci
-npm run provision -- --inspect --profile meridian --auth-directory /Users/jay/Documents/meridian --account-id ACCOUNT_ID_32_HEX
+npm run provision -- --inspect --profile meridian --auth-directory <meridian-checkout> --account-id ACCOUNT_ID_32_HEX
 ```
 
 Inspection checks the authenticated account context, Workers permission evidence, D1 and Vectorize list access, and the Workers AI model catalog. It inventories names and nonsecret provider identifiers. Account-specific quota and billing state remain explicit provider evidence; the tool does not infer them from a successful dry run.
 
-The existing historical resources `mac-brain-db` and `mac-brain-index` are pre-existing resources. They are not Phase-5 transaction resources and must never be selected for rollback.
+Resources from earlier releases are pre-existing resources. They are not Phase-5 transaction resources and must never be selected for rollback.
 
 Before provisioning, compute the digest from the exact source/artifact root that the manifest describes:
 
@@ -35,6 +35,13 @@ npm run provision -- --artifact-digest --source-root /path/to/core-artifact
 
 The returned digest must be the manifest's `artifact.sourceDigest`. The digest excludes generated dependency/config directories and dotenv/private-key files so credentials cannot enter the release identity.
 
+Generate the B manifest from the actual Phase-5A Core contract and minimized
+Core artifact:
+
+```sh
+npm run provision -- --core-manifest --source-root <core-artifact-root>
+```
+
 ## Manifest contract
 
 The minimum shape is:
@@ -43,32 +50,32 @@ The minimum shape is:
 {
   "kind": "meridian-release-manifest",
   "manifestVersion": 1,
-  "releaseVersion": "5.0.0-candidate.1",
-  "apiVersion": "core.v1",
-  "schemaVersion": "core.v1",
+  "releaseVersion": "5A.1.0",
+  "apiVersion": "1.0.0",
+  "schemaVersion": 2,
   "profile": { "name": "core", "modules": ["core", "semantic-search"] },
   "workersAI": { "model": "@cf/baai/bge-base-en-v1.5", "vectorDimensions": 768 },
   "compatibility": {
-    "macOrchestrator": { "min": "5.0.0", "max": "5.x" },
-    "migrations": { "min": 0, "max": 1 }
+    "macOrchestrator": { "min": "1.0.0", "max": "1.x" },
+    "migrations": { "min": 2, "max": 2 }
   },
   "worker": {
     "namePrefix": "meridian-core",
-    "entrypoint": "src/index.js",
-    "compatibilityDate": "2026-08-01",
+    "entrypoint": "src/core/worker.js",
+    "compatibilityDate": "2026-08-14",
     "bindings": { "d1": "DB", "vectorize": "VECTOR_INDEX", "ai": "AI" },
     "credentialSecretName": "MERIDIAN_CORE_TOKEN"
   },
   "resources": {
-    "d1": { "namePrefix": "meridian-d1" },
-    "vectorize": { "namePrefix": "meridian-index", "dimensions": 768, "metric": "cosine" }
+    "d1": { "namePrefix": "meridian-core-db" },
+    "vectorize": { "namePrefix": "meridian-core-index", "dimensions": 768, "metric": "cosine" }
   },
   "migrations": { "schemaPath": "schema.sql", "directory": "migrations" },
   "artifact": { "sourceDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
 }
 ```
 
-The digest in a real candidate must be computed from the exact source/artifact input. The sample is shape-only. Provisioning requires the source root and rejects digest drift before provider mutation. Manifest validation rejects absolute paths, Telegram/Workflow references, unknown fields, invalid binding identifiers, illegal names, and model/vector dimension drift.
+The digest in a real candidate must be computed from the exact minimized Core artifact. The generated manifest points to `src/core/worker.js`, `schema.sql`, `migrations/`, and `MERIDIAN_CORE_TOKEN`. Provisioning requires the source root and rejects digest drift before provider mutation. Manifest validation rejects absolute paths, Telegram/Workflow references, unknown fields, invalid binding identifiers, illegal names, and model/vector dimension drift.
 
 ## Candidate provisioning
 
@@ -81,12 +88,12 @@ npm run provision -- \
   --source-root path/to/core-artifact \
   --transaction tx-2026-08-14-candidate-001 \
   --profile meridian \
-  --auth-directory /Users/jay/Documents/meridian \
+  --auth-directory <meridian-checkout> \
   --account-id ACCOUNT_ID_32_HEX \
   --allow-live-mutation
 ```
 
-The CLI creates an ephemeral account-pinned bootstrap Wrangler config under the source root before capability reads, inventory, or D1/Vectorize creation, then creates a second resource-bound config after the provider IDs are known; both are removed in a `finally` block. The provisioner realpath-verifies each config file and requires its resolved Worker entrypoint and migration directory to match the selected artifact root exactly, so relative paths cannot upload code outside the hashed artifact. It also creates a private mode-0600 secrets file for the immutable upload and removes it after the transaction. The ledger is written outside the repository by default at `~/.config/meridian/provisioning/<transaction>.json`; use `--state` to choose another nonsecret path. The pinned Wrangler adapter does not provide an atomic Worker reservation, so the live `--provision` path stops with `worker_reservation_unsupported` before creating D1 or Vectorize; a provider/API adapter implementing the reservation hook is required for controlled live staging.
+The CLI creates an ephemeral account-pinned bootstrap Wrangler config under the source root before capability reads, inventory, or D1/Vectorize creation, then creates a second resource-bound config after the provider IDs are known; both are removed in a `finally` block. The provisioner realpath-verifies each config file and requires its resolved Worker entrypoint, schema, and migration directory to match the selected artifact root exactly, so relative paths cannot upload code outside the hashed artifact. It also creates a private mode-0600 secrets file for the immutable upload and removes it after the transaction. The ledger is written to an explicit nonsecret state path. The pinned Wrangler adapter does not provide an atomic Worker reservation, so the live `--provision` path stops with `worker_reservation_unsupported` before creating D1 or Vectorize; a provider/API adapter implementing the reservation hook is required for controlled live staging.
 
 The transaction order is:
 
@@ -107,14 +114,14 @@ The independent branch can reach `candidate_deployed`/`pending_acceptance` witho
 
 ```sh
 npm run provision -- \
-  --rollback ~/.config/meridian/provisioning/tx-2026-08-14-candidate-001.json \
+  --rollback <transaction-ledger-path> \
   --profile meridian \
-  --auth-directory /Users/jay/Documents/meridian \
+  --auth-directory <meridian-checkout> \
   --account-id ACCOUNT_ID_32_HEX \
   --allow-live-mutation
 ```
 
-Rollback verifies the tamper-evident ledger and account context, re-inventories resources, requires a matching succeeded create mutation, and compares exact recorded provider IDs and immutable attributes before any cleanup decision. An unresolved Worker, D1, or Vectorize create intent, or an exact provider ID found under another name, records an ownership failure and blocks rollback rather than treating the resource as absent. Automatic cleanup additionally requires a provider method that deletes by exact provider ID atomically and a post-delete inventory proof that the exact resource is absent. The pinned Wrangler adapter does not expose that capability because its current D1/Vectorize delete commands accept names only; rollback therefore records `delete_unsupported` and performs no deletion with this adapter. A provider/API adapter with atomic ID deletion may be supplied later. A no-op or unverified delete response records `delete_unverified` and blocks completion. Pre-existing and uncertain resources are preserved. Re-running rollback is idempotent. A Worker candidate is recorded as preserved because deleting a Worker/version is a separate destructive operator decision.
+Rollback verifies the tamper-evident ledger and account context, re-inventories resources, requires a matching succeeded create mutation, and compares exact recorded provider IDs and immutable attributes before any cleanup decision. An unresolved Worker, D1, or Vectorize create intent, or an exact provider ID found under another name, records an ownership failure and blocks rollback rather than treating the resource as absent. Automatic cleanup additionally requires a provider method that deletes by exact provider ID atomically and a post-delete inventory proof that the exact resource is absent. The pinned Wrangler adapter does not expose that capability because its current D1/Vectorize delete commands accept names only; rollback therefore records `delete_unsupported` and performs no deletion with this adapter. A provider/API adapter with atomic ID deletion may be supplied later. A no-op or unverified delete response records `delete_unverified` and blocks completion. Pre-existing and uncertain resources are preserved. Re-running rollback is idempotent. A transaction-owned Worker is recorded as ownership-unproven and leaves rollback `blocked` because deleting a Worker/version is a separate destructive operator decision; the provisioner never claims rollback is complete while the Worker remains.
 
 If ownership verification fails, rollback records `blocked` and performs no deletion for that resource. Do not resolve an ownership mismatch by deleting by name.
 
@@ -126,6 +133,7 @@ npm run typecheck
 node --check scripts/provision.mjs
 npm run provision -- --help
 npm run provision -- --artifact-digest --source-root /path/to/core-artifact
+npm run provision -- --core-manifest --source-root <core-artifact-root>
 npm run dry-run
 ```
 

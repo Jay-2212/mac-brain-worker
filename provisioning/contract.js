@@ -11,12 +11,18 @@ const NAME_PATTERN = /^[a-z][a-z0-9-]{0,62}$/;
 const SECRET_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,127}$/;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const WORKER_VERSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TRANSACTION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 
 export class ContractError extends Error {
   constructor(message) {
     super(message);
     this.name = 'ContractError';
   }
+}
+
+export function validateTransactionId(value) {
+  if (typeof value !== 'string' || !TRANSACTION_ID_PATTERN.test(value)) throw new ContractError('transactionId must be bounded safe text');
+  return value;
 }
 
 const BINDING_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,31}$/;
@@ -147,11 +153,11 @@ export function validateReleaseManifest(input) {
 
   if (manifest.kind !== RELEASE_MANIFEST_KIND) throw new ContractError(`kind must be ${RELEASE_MANIFEST_KIND}`);
   if (manifest.manifestVersion !== CONTRACT_VERSION) throw new ContractError(`manifestVersion must be ${CONTRACT_VERSION}`);
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(requiredString(manifest, 'releaseVersion'))) {
+  if (!/^[0-9A-Za-z]+\.[0-9A-Za-z]+\.[0-9A-Za-z]+(?:-[0-9A-Za-z.-]+)?$/.test(requiredString(manifest, 'releaseVersion'))) {
     throw new ContractError('releaseVersion must be a semver-like version');
   }
   requiredString(manifest, 'apiVersion');
-  requiredString(manifest, 'schemaVersion');
+  requiredInteger(manifest, 'schemaVersion', { min: 1 });
 
   const profile = requiredRecord(manifest, 'profile');
   assertExactKeys(profile, ['name', 'modules'], 'profile');
@@ -285,7 +291,7 @@ function candidatePayload(candidate) {
 
 export function createCandidate({ manifest, transactionId, accountId, resources, configDigest, deployment }) {
   const normalizedManifest = validateReleaseManifest(manifest);
-  if (typeof transactionId !== 'string' || transactionId.length === 0) throw new ContractError('transactionId is required');
+  validateTransactionId(transactionId);
   if (typeof accountId !== 'string' || !/^[0-9a-f]{32}$/i.test(accountId)) throw new ContractError('accountId must be a 32-character provider account ID');
   assertDigest(configDigest, 'configDigest');
   if (!isRecord(resources)) throw new ContractError('resources must be an object');
@@ -315,7 +321,7 @@ export function verifyCandidate(candidate, expected = {}) {
     throw new ContractError('candidate kind or version is invalid');
   }
   validateReleaseManifest(candidate.manifest);
-  if (typeof candidate.transactionId !== 'string' || candidate.transactionId.length === 0) throw new ContractError('candidate transaction ID is invalid');
+  validateTransactionId(candidate.transactionId);
   if (expected.transactionId && candidate.transactionId !== expected.transactionId) throw new ContractError('candidate transaction ID does not match expected transaction');
   if (typeof candidate.accountId !== 'string' || !/^[0-9a-f]{32}$/i.test(candidate.accountId)) {
     throw new ContractError('candidate account ID is invalid');

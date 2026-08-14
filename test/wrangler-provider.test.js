@@ -18,16 +18,16 @@ import { TEST_VERSION_ID } from './worker-version-ids.js';
 const MANIFEST = {
   kind: 'meridian-release-manifest',
   manifestVersion: 1,
-  releaseVersion: '5.0.0-candidate.1',
-  apiVersion: 'core.v1',
-  schemaVersion: 'core.v1',
+  releaseVersion: '5A.1.0',
+  apiVersion: '1.0.0',
+  schemaVersion: 2,
   profile: { name: 'core', modules: ['core', 'semantic-search'] },
   workersAI: { model: '@cf/baai/bge-base-en-v1.5', vectorDimensions: 768 },
-  compatibility: { macOrchestrator: { min: '5.0.0', max: '5.x' }, migrations: { min: 0, max: 1 } },
+  compatibility: { macOrchestrator: { min: '1.0.0', max: '1.x' }, migrations: { min: 2, max: 2 } },
   worker: {
     namePrefix: 'meridian-core',
-    entrypoint: 'src/index.js',
-    compatibilityDate: '2026-08-01',
+    entrypoint: 'src/core/worker.js',
+    compatibilityDate: '2026-08-14',
     bindings: { d1: 'DB', vectorize: 'VECTOR_INDEX', ai: 'AI' },
     credentialSecretName: 'MERIDIAN_CORE_TOKEN',
   },
@@ -62,7 +62,7 @@ describe('candidate Wrangler config', () => {
 
     expect(config.account_id).toBe(ACCOUNT_ID);
     expect(config.name).toBe(resources.worker.name);
-    expect(config.main).toBe('../src/index.js');
+    expect(config.main).toBe('../src/core/worker.js');
     expect(config.d1_databases[0].migrations_dir).toBe('../migrations');
     expect(config.d1_databases).toEqual([expect.objectContaining({ database_id: 'd1-id-001', binding: 'DB' })]);
     expect(config.vectorize).toEqual([expect.objectContaining({ index_name: resources.vectorize.name, binding: 'VECTOR_INDEX' })]);
@@ -79,8 +79,8 @@ describe('candidate Wrangler config', () => {
 
     expect(config).toEqual({
       name: 'meridian-core-tx-001',
-      main: '../src/index.js',
-      compatibility_date: '2026-08-01',
+      main: '../src/core/worker.js',
+      compatibility_date: '2026-08-14',
       account_id: ACCOUNT_ID,
     });
   });
