@@ -223,7 +223,7 @@ async function reconcileMissingSources({ state, source, scope, scan, client, sta
     }
     try {
       const acknowledgement = await client.deleteSource({ sourceId });
-      if (acknowledgement?.ok === false) throw new IndexerRunError('remote_failed');
+      if (!positiveDeleteAcknowledgement(acknowledgement)) throw new IndexerRunError('remote_failed');
     } catch (error) {
       counts.delete_failed += 1;
       counts.reconciliation_required += 1;
@@ -284,6 +284,12 @@ function safeReconciliationCode(error) {
     : 'state_reconciliation_required';
 }
 
+function positiveDeleteAcknowledgement(value) {
+  if (value === true || value?.ok === true) return true;
+  const status = Number(value?.status);
+  return Number.isInteger(status) && status >= 200 && status < 300;
+}
+
 export async function runOnce({
   sources,
   client,
@@ -333,6 +339,7 @@ export async function runOnce({
         reasons: [...(discovered.scan?.reasons || [])],
         observedPaths: [...(discovered.scan?.observedPaths || entries.map((entry) => entry.relativePath))],
       };
+      if (scope.identityKnown !== true) markScanUncertain(scan, 'scope_identity_unavailable');
       for (const entry of entries) {
         if (cancelled(signal)) return finish('cancelled');
         counts.discovered += 1;

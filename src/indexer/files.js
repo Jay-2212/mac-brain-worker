@@ -155,15 +155,16 @@ export async function scopeIdentityFor({ rootPath, sourceId, fsImpl = DEFAULT_FS
   if (typeof rootPath !== 'string' || !isAbsolute(rootPath)) throw new IndexerFileError('root_path_required');
   if (typeof sourceId !== 'string' || sourceId.length === 0) throw new IndexerFileError('source_id_required');
   const root = resolve(rootPath);
+  if (typeof fsImpl.lstat !== 'function') return { rootIdentity: null, scopeIdentity: null, identityKnown: false };
   let info = null;
   try {
-    if (typeof fsImpl.lstat === 'function') info = await fsImpl.lstat(root);
+    info = await fsImpl.lstat(root);
   } catch {
-    info = null;
+    return { rootIdentity: null, scopeIdentity: null, identityKnown: false };
   }
   const rootIdentity = `r-${createHash('sha256').update(`${root}\u0000${String(info?.dev ?? 'unknown')}\u0000${String(info?.ino ?? 'unknown')}`, 'utf8').digest('hex')}`;
   const scopeIdentity = `s-${createHash('sha256').update(`${sourceId}\u0000${rootIdentity}`, 'utf8').digest('hex')}`;
-  return { rootIdentity, scopeIdentity };
+  return { rootIdentity, scopeIdentity, identityKnown: true };
 }
 
 function classifyExtension(relativePath) {

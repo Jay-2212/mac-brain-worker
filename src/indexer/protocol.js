@@ -199,7 +199,7 @@ export function validateProgressEvent(input) {
   if (value.source_id !== undefined) validateSourceId(value.source_id);
   if (value.relative_path !== undefined) validateRelativePath(value.relative_path);
   if (value.generation !== undefined) validateGeneration(value.generation);
-  if (value.code !== undefined && !SKIP_CODES.has(value.code) && !['remote_failed', 'index_failed', 'state_reconciliation_required', 'cancelled', 'incomplete_scan'].includes(value.code)) invalid('progress code is invalid');
+  if (value.code !== undefined && !SKIP_CODES.has(value.code) && !['remote_failed', 'index_failed', 'state_reconciliation_required', 'cancelled', 'incomplete_scan', 'scope_identity_unavailable'].includes(value.code)) invalid('progress code is invalid');
   for (const key of ['expected_chunks', 'uploaded_chunks', 'total_chunks']) {
     if (value[key] !== undefined && (!Number.isSafeInteger(value[key]) || value[key] < 0 || value[key] > MAX_PROGRESS_COUNT)) invalid('progress count is invalid');
   }

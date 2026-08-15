@@ -17,7 +17,7 @@ async function fixture(text = 'one two three') {
   return root;
 }
 
-function fakeClient({ delay = 0, failAt = null, deleteFail = false } = {}) {
+function fakeClient({ delay = 0, failAt = null, deleteFail = false, deleteResponse = 'ok' } = {}) {
   const calls = [];
   const client = {
     calls,
@@ -32,7 +32,7 @@ function fakeClient({ delay = 0, failAt = null, deleteFail = false } = {}) {
         error.code = 'remote_failed';
         throw error;
       }
-      return { ok: true };
+      return deleteResponse === 'missing' ? undefined : { ok: true };
     },
   };
   return client;
@@ -284,5 +284,61 @@ describe('Meridian one-shot indexer runner', () => {
     expect(result.counts.committed).toBe(1);
     expect(client.calls[0][0]).toBe('begin');
     expect(client.calls.some(([name]) => name === 'deleteSource')).toBe(false);
+  });
+
+  it('does not reconcile when root identity cannot be verified', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    await mkdir(join(root, 'notes'), { recursive: true });
+    await writeFile(join(root, 'notes/unverified.md'), 'unverified');
+    const state = createMemoryStateStore();
+    await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }], client: fakeClient(), stateStore: state });
+    await rm(join(root, 'notes/unverified.md'));
+
+    let lstatCalls = 0;
+    const transient = new Error('identity lookup interrupted');
+    transient.code = 'EIO';
+    const client = fakeClient();
+    const result = await runOnce({
+      sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }],
+      client,
+      stateStore: state,
+      fileSystem: {
+        lstat: async (path) => {
+          if (lstatCalls++ === 0) throw transient;
+          return {
+            dev: 1,
+            ino: 2,
+            isDirectory: () => path === join(root, 'notes'),
+            isFile: () => false,
+            isSymbolicLink: () => false,
+          };
+        },
+        readdir: async () => [],
+      },
+    });
+    expect(result.counts.deleted).toBe(0);
+    expect(result.counts.reconciliation_skipped).toBe(1);
+    expect(client.calls).toEqual([]);
+    expect((await state.read()).sources[derivedSourceId('scope-001', 'notes/unverified.md')]).toBeDefined();
+  });
+
+  it('retains local state when a delete lacks positive Core acknowledgement', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    await mkdir(join(root, 'notes'), { recursive: true });
+    await writeFile(join(root, 'notes/unacknowledged.md'), 'unacknowledged');
+    const state = createMemoryStateStore();
+    await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }], client: fakeClient(), stateStore: state });
+    await rm(join(root, 'notes/unacknowledged.md'));
+
+    const result = await runOnce({
+      sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }],
+      client: fakeClient({ deleteResponse: 'missing' }),
+      stateStore: state,
+    });
+    expect(result.status).toBe('reconciliation_required');
+    expect(result.counts.delete_failed).toBe(1);
+    expect((await state.read()).sources[derivedSourceId('scope-001', 'notes/unacknowledged.md')]).toBeDefined();
   });
 });
