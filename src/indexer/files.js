@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, open, readdir, readFile, stat } from 'node:fs/promises';
+import { lstat, open, opendir, readdir, readFile, stat } from 'node:fs/promises';
 import { O_NOFOLLOW, O_RDONLY } from 'node:constants';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { validateRelativePath } from './protocol.js';
@@ -12,7 +12,7 @@ export const DEFAULT_SUPPORTED_EXTENSIONS = Object.freeze([
 
 const SUPPORTED_EXTENSIONS = new Set(DEFAULT_SUPPORTED_EXTENSIONS);
 const ENCRYPTED_EXTENSIONS = new Set(['.enc', '.encrypted']);
-const DEFAULT_FS = Object.freeze({ lstat, open, readdir, readFile, stat });
+const DEFAULT_FS = Object.freeze({ lstat, open, opendir, readdir, readFile, stat });
 
 export class IndexerFileError extends Error {
   constructor(code, message = code) {
@@ -79,14 +79,36 @@ function validateSelection(selection) {
   }
 }
 
-async function walk(rootPath, currentPath, fsImpl, output, scan, maxEntries) {
+async function readDirectoryEntries(currentPath, fsImpl, maxEntries, bounded) {
+  if (bounded && typeof fsImpl.opendir === 'function') {
+    const directory = await fsImpl.opendir(currentPath);
+    const entries = [];
+    let truncated = false;
+    try {
+      while (entries.length < maxEntries) {
+        const entry = await directory.read();
+        if (entry === null) break;
+        entries.push(entry);
+      }
+      if (entries.length >= maxEntries && (await directory.read()) !== null) truncated = true;
+    } finally {
+      await directory.close().catch(() => {});
+    }
+    return { entries, truncated };
+  }
+  return { entries: await fsImpl.readdir(currentPath, { withFileTypes: true }), truncated: false };
+}
+
+async function walk(rootPath, currentPath, fsImpl, output, scan, maxEntries, bounded) {
   if (output.length >= maxEntries) {
     scan.truncated = true;
     return;
   }
   let entries;
   try {
-    entries = await fsImpl.readdir(currentPath, { withFileTypes: true });
+    const directory = await readDirectoryEntries(currentPath, fsImpl, maxEntries - output.length, bounded);
+    entries = directory.entries;
+    if (directory.truncated) scan.truncated = true;
   } catch (error) {
     const relativePath = relativeInside(rootPath, currentPath);
     if (error?.code === 'EACCES' || error?.code === 'EPERM') {
@@ -113,7 +135,7 @@ async function walk(rootPath, currentPath, fsImpl, output, scan, maxEntries) {
       output.push(skip(childRelativePath, 'symlink_unsupported'));
       observe(scan, childRelativePath);
     } else if (entry.isDirectory()) {
-      await walk(rootPath, child, fsImpl, output, scan, maxEntries);
+      await walk(rootPath, child, fsImpl, output, scan, maxEntries, bounded);
     } else if (entry.isFile()) {
       output.push({ kind: 'file', absolutePath: child, relativePath: childRelativePath });
       observe(scan, childRelativePath);
@@ -131,6 +153,7 @@ export async function discoverFiles({ rootPath, paths, fsImpl = DEFAULT_FS, maxE
   const root = resolve(rootPath);
   const output = [];
   const scan = createScanMetadata();
+  const bounded = maxEntries !== Number.MAX_SAFE_INTEGER;
   for (const selection of paths) {
     if (output.length >= maxEntries) {
       scan.truncated = true;
@@ -160,7 +183,7 @@ export async function discoverFiles({ rootPath, paths, fsImpl = DEFAULT_FS, maxE
       output.push(skip(candidateRelativePath, 'symlink_unsupported'));
       observe(scan, candidateRelativePath);
     } else if (info.isDirectory()) {
-      await walk(root, candidate, fsImpl, output, scan, maxEntries);
+      await walk(root, candidate, fsImpl, output, scan, maxEntries, bounded);
     } else if (info.isFile()) {
       output.push({ kind: 'file', absolutePath: candidate, relativePath: candidateRelativePath });
       observe(scan, candidateRelativePath);
@@ -201,10 +224,25 @@ function classifyExtension(relativePath) {
   return null;
 }
 
+async function readBoundedHandle(handle, maxBytes) {
+  if (typeof handle.read !== 'function') return handle.readFile();
+  const buffer = Buffer.allocUnsafe(maxBytes + 1);
+  let offset = 0;
+  while (offset < buffer.length) {
+    const result = await handle.read(buffer, offset, buffer.length - offset, null);
+    const bytesRead = Number(result?.bytesRead);
+    if (!Number.isSafeInteger(bytesRead) || bytesRead < 0 || bytesRead > buffer.length - offset) throw new IndexerFileError('read_failed');
+    offset += bytesRead;
+    if (bytesRead === 0) break;
+  }
+  return buffer.subarray(0, offset);
+}
+
 export async function readIndexableFile(file, { maxBytes = DEFAULT_MAX_FILE_BYTES, fsImpl = DEFAULT_FS, rootPath } = {}) {
   if (!file || file.kind !== 'file' || typeof file.relativePath !== 'string' || typeof file.absolutePath !== 'string') {
     throw new IndexerFileError('file_input_invalid');
   }
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new IndexerFileError('max_bytes_invalid');
   if (rootPath !== undefined) {
     try {
       if (relativeInside(resolve(rootPath), resolve(file.absolutePath)) !== file.relativePath) throw new IndexerFileError('path_outside_root');
@@ -238,7 +276,7 @@ export async function readIndexableFile(file, { maxBytes = DEFAULT_MAX_FILE_BYTE
       handle = await fsImpl.open(file.absolutePath, O_RDONLY | O_NOFOLLOW);
       const opened = await handle.stat();
       if (!Number.isSafeInteger(opened.size) || opened.size < 0 || opened.size > maxBytes) return skip(file.relativePath, 'oversized');
-      bytes = await handle.readFile();
+      bytes = await readBoundedHandle(handle, maxBytes);
     } else {
       bytes = await fsImpl.readFile(file.absolutePath);
     }

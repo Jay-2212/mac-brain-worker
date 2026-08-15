@@ -1,4 +1,4 @@
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, opendir, rm, writeFile } from 'node:fs/promises';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -91,6 +91,64 @@ describe('Meridian indexer local file layer', () => {
 
     expect(files).toHaveLength(1);
     expect(files.scan).toMatchObject({ complete: false, uncertain: false, truncated: true });
+  });
+
+  it('uses a bounded directory stream when the preview entry budget is finite', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    await mkdir(join(root, 'notes'), { recursive: true });
+    await writeFile(join(root, 'notes/a.md'), 'a');
+    await writeFile(join(root, 'notes/b.md'), 'b');
+    const calls = [];
+    const files = await discoverFiles({
+      rootPath: root,
+      paths: ['notes'],
+      maxEntries: 1,
+      fsImpl: {
+        lstat,
+        opendir: async (path) => {
+          const directory = await opendir(path);
+          const originalRead = directory.read.bind(directory);
+          return {
+            read: async () => {
+              calls.push('read');
+              return originalRead();
+            },
+            close: () => directory.close(),
+          };
+        },
+      },
+    });
+
+    expect(files).toHaveLength(1);
+    expect(files.scan.truncated).toBe(true);
+    expect(calls.length).toBeLessThanOrEqual(2);
+  });
+
+  it('caps bytes read from a file handle even if the file grows after stat', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    const file = { kind: 'file', absolutePath: join(root, 'notes.md'), relativePath: 'notes.md' };
+    const bytes = Buffer.from('0123456789');
+    const handle = {
+      stat: async () => ({ size: 4 }),
+      read: async (buffer, offset, length) => {
+        const count = Math.min(length, bytes.length - offset);
+        bytes.copy(buffer, offset, offset, offset + count);
+        return { bytesRead: count };
+      },
+      close: async () => {},
+    };
+    const result = await readIndexableFile(file, {
+      maxBytes: 4,
+      fsImpl: {
+        lstat: async () => ({ isSymbolicLink: () => false }),
+        stat: async () => ({ size: 4, mtimeMs: 1 }),
+        open: async () => handle,
+      },
+    });
+
+    expect(result).toMatchObject({ kind: 'skip', skip: { code: 'oversized' } });
   });
 
   it('marks a disappeared explicit selection uncertain without throwing', async () => {
