@@ -18,9 +18,10 @@ export const CORE_ENDPOINTS = Object.freeze({
 const SAFE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const SAFE_METADATA = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const ACTIONS = new Set(['begin', 'commit', 'cancel']);
-const SKIP_CODES = new Set(['unsupported', 'encrypted', 'oversized', 'permission_denied', 'symlink_unsupported', 'invalid_utf8', 'unavailable']);
+const SKIP_CODES = new Set(['unsupported', 'encrypted', 'oversized', 'permission_denied', 'symlink_unsupported', 'invalid_utf8', 'unavailable', 'read_failed', 'discovery_failed']);
 const PROGRESS_STATUSES = new Set(['completed', 'partial_failure', 'cancelled', 'reconciliation_required']);
-const COUNT_KEYS = ['discovered', 'unchanged', 'committed', 'skipped', 'failed', 'cancelled', 'reconciliation_required'];
+const BASE_COUNT_KEYS = ['discovered', 'unchanged', 'committed', 'skipped', 'failed', 'cancelled', 'reconciliation_required'];
+const COUNT_KEYS = [...BASE_COUNT_KEYS, 'deleted', 'delete_failed', 'reconciliation_skipped'];
 const MAX_PROGRESS_COUNT = 1_000_000_000;
 const EVENT_FIELDS = Object.freeze({
   run_started: ['protocol_version', 'type'],
@@ -33,6 +34,9 @@ const EVENT_FIELDS = Object.freeze({
   source_committed: ['protocol_version', 'type', 'source_id', 'relative_path', 'generation'],
   source_failed: ['protocol_version', 'type', 'source_id', 'relative_path', 'generation', 'code'],
   source_cancelled: ['protocol_version', 'type', 'source_id', 'relative_path', 'generation'],
+  source_deleted: ['protocol_version', 'type', 'source_id', 'relative_path'],
+  source_delete_failed: ['protocol_version', 'type', 'source_id', 'relative_path', 'code'],
+  reconciliation_skipped: ['protocol_version', 'type', 'source_id', 'code'],
 });
 
 export class IndexerProtocolError extends Error {
@@ -195,7 +199,7 @@ export function validateProgressEvent(input) {
   if (value.source_id !== undefined) validateSourceId(value.source_id);
   if (value.relative_path !== undefined) validateRelativePath(value.relative_path);
   if (value.generation !== undefined) validateGeneration(value.generation);
-  if (value.code !== undefined && !SKIP_CODES.has(value.code) && !['remote_failed', 'index_failed', 'state_reconciliation_required', 'cancelled'].includes(value.code)) invalid('progress code is invalid');
+  if (value.code !== undefined && !SKIP_CODES.has(value.code) && !['remote_failed', 'index_failed', 'state_reconciliation_required', 'cancelled', 'incomplete_scan'].includes(value.code)) invalid('progress code is invalid');
   for (const key of ['expected_chunks', 'uploaded_chunks', 'total_chunks']) {
     if (value[key] !== undefined && (!Number.isSafeInteger(value[key]) || value[key] < 0 || value[key] > MAX_PROGRESS_COUNT)) invalid('progress count is invalid');
   }
@@ -204,8 +208,10 @@ export function validateProgressEvent(input) {
     if (!value.counts || typeof value.counts !== 'object' || Array.isArray(value.counts)) invalid('progress counts are invalid');
     const unknownCount = Object.keys(value.counts).find((key) => !COUNT_KEYS.includes(key));
     if (unknownCount) invalid('progress counts contain unknown fields');
-    if (Object.keys(value.counts).length !== COUNT_KEYS.length || COUNT_KEYS.some((key) => !Number.isSafeInteger(value.counts[key]) || value.counts[key] < 0 || value.counts[key] > MAX_PROGRESS_COUNT)) invalid('progress counts are invalid');
-    if (value.counts.unchanged + value.counts.committed + value.counts.skipped + value.counts.failed + value.counts.cancelled + value.counts.reconciliation_required > value.counts.discovered) invalid('progress counts are inconsistent');
+    if (BASE_COUNT_KEYS.some((key) => !Object.hasOwn(value.counts, key)) || Object.keys(value.counts).some((key) => !COUNT_KEYS.includes(key)) || COUNT_KEYS.some((key) => Object.hasOwn(value.counts, key) && (!Number.isSafeInteger(value.counts[key]) || value.counts[key] < 0 || value.counts[key] > MAX_PROGRESS_COUNT))) invalid('progress counts are invalid');
+    const fileOutcomes = value.counts.unchanged + value.counts.committed + value.counts.skipped + value.counts.failed + value.counts.cancelled;
+    const reconciliationCapacity = value.counts.discovered + (value.counts.delete_failed || 0) + (value.counts.reconciliation_skipped || 0);
+    if (fileOutcomes > value.counts.discovered || value.counts.reconciliation_required > reconciliationCapacity) invalid('progress counts are inconsistent');
   }
   if (value.type === 'chunk_uploaded' && value.uploaded_chunks > value.total_chunks) invalid('uploaded chunk count exceeds total');
   safeJsonCheck(value);

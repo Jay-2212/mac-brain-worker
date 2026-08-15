@@ -17,7 +17,7 @@ async function fixture(text = 'one two three') {
   return root;
 }
 
-function fakeClient({ delay = 0, failAt = null } = {}) {
+function fakeClient({ delay = 0, failAt = null, deleteFail = false } = {}) {
   const calls = [];
   const client = {
     calls,
@@ -25,6 +25,15 @@ function fakeClient({ delay = 0, failAt = null } = {}) {
     async ingest(payload) { calls.push(['ingest', payload]); if (delay) await new Promise((resolve) => setTimeout(resolve, delay)); if (failAt === 'ingest') throw new Error('provider body secret'); },
     async commit(payload) { calls.push(['commit', payload]); if (failAt === 'commit') throw new Error('provider body secret'); },
     async cancel(payload) { calls.push(['cancel', payload]); },
+    async deleteSource(payload) {
+      calls.push(['deleteSource', payload]);
+      if (deleteFail) {
+        const error = new Error('provider body secret');
+        error.code = 'remote_failed';
+        throw error;
+      }
+      return { ok: true };
+    },
   };
   return client;
 }
@@ -165,5 +174,115 @@ describe('Meridian one-shot indexer runner', () => {
     const persisted = await readFile(statePath, 'utf8');
     expect(persisted).not.toContain(root);
     expect(persisted).not.toMatch(/token|\/Users\/|\/tmp\//i);
+  });
+
+  it('deletes a genuinely disappeared file only after a complete directory scan', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    await mkdir(join(root, 'notes'), { recursive: true });
+    await writeFile(join(root, 'notes/deleted.md'), 'will disappear');
+    const state = createMemoryStateStore();
+    await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }], client: fakeClient(), stateStore: state });
+    await rm(join(root, 'notes/deleted.md'));
+
+    const client = fakeClient();
+    const result = await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }], client, stateStore: state });
+    expect(result.counts.deleted).toBe(1);
+    expect(client.calls).toEqual([['deleteSource', { sourceId: derivedSourceId('scope-001', 'notes/deleted.md') }]]);
+    expect((await state.read()).sources[derivedSourceId('scope-001', 'notes/deleted.md')]).toBeUndefined();
+  });
+
+  it('does not reconcile a file hidden by an uncertain parent traversal', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    await mkdir(join(root, 'notes'), { recursive: true });
+    await writeFile(join(root, 'notes/hidden.md'), 'must remain');
+    const state = createMemoryStateStore();
+    await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }], client: fakeClient(), stateStore: state });
+
+    const denied = new Error('permission denied');
+    denied.code = 'EACCES';
+    const client = fakeClient();
+    const result = await runOnce({
+      sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }],
+      client,
+      stateStore: state,
+      fileSystem: {
+        lstat: async (path) => ({
+          dev: 1,
+          ino: path === root ? 2 : 3,
+          isDirectory: () => path === join(root, 'notes'),
+          isFile: () => false,
+          isSymbolicLink: () => false,
+        }),
+        readdir: async () => { throw denied; },
+      },
+    });
+    expect(result.counts.deleted).toBe(0);
+    expect(result.counts.reconciliation_skipped).toBe(1);
+    expect(client.calls).toEqual([]);
+    expect((await state.read()).sources[derivedSourceId('scope-001', 'notes/hidden.md')]).toBeDefined();
+  });
+
+  it('retains deletion state after a remote failure and retries idempotently', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    await mkdir(join(root, 'notes'), { recursive: true });
+    await writeFile(join(root, 'notes/retry.md'), 'retry');
+    const state = createMemoryStateStore();
+    await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }], client: fakeClient(), stateStore: state });
+    await rm(join(root, 'notes/retry.md'));
+
+    const failed = await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }], client: fakeClient({ deleteFail: true }), stateStore: state });
+    expect(failed.status).toBe('reconciliation_required');
+    expect((await state.read()).sources[derivedSourceId('scope-001', 'notes/retry.md')]).toBeDefined();
+
+    const retriedClient = fakeClient();
+    const retried = await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }], client: retriedClient, stateStore: state });
+    expect(retried.counts.deleted).toBe(1);
+    expect(retriedClient.calls).toHaveLength(1);
+    expect((await state.read()).sources[derivedSourceId('scope-001', 'notes/retry.md')]).toBeUndefined();
+  });
+
+  it('does not reconcile after cancellation or outside a contracted selection', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    await mkdir(join(root, 'notes'), { recursive: true });
+    await writeFile(join(root, 'notes/kept.md'), 'kept');
+    await writeFile(join(root, 'notes/contracted.md'), 'contracted');
+    const state = createMemoryStateStore();
+    await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }], client: fakeClient(), stateStore: state });
+    await rm(join(root, 'notes/contracted.md'));
+
+    const controller = new AbortController();
+    controller.abort();
+    const cancelledClient = fakeClient();
+    const cancelled = await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }], client: cancelledClient, stateStore: state, signal: controller.signal });
+    expect(cancelled.status).toBe('cancelled');
+    expect(cancelledClient.calls).toEqual([]);
+
+    const contractedClient = fakeClient();
+    const contracted = await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes/kept.md'] }], client: contractedClient, stateStore: state });
+    expect(contracted.counts.deleted).toBe(0);
+    expect(contractedClient.calls).toEqual([]);
+    expect((await state.read()).sources[derivedSourceId('scope-001', 'notes/contracted.md')]).toBeDefined();
+  });
+
+  it('does not alias a new root with the previous scope identity', async () => {
+    const firstRoot = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    const secondRoot = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(firstRoot, secondRoot);
+    await mkdir(join(firstRoot, 'notes'), { recursive: true });
+    await mkdir(join(secondRoot, 'notes'), { recursive: true });
+    await writeFile(join(firstRoot, 'notes/same.md'), 'old root');
+    await writeFile(join(secondRoot, 'notes/same.md'), 'new root');
+    const state = createMemoryStateStore();
+    await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: firstRoot, paths: ['notes'] }], client: fakeClient(), stateStore: state });
+
+    const client = fakeClient();
+    const result = await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: secondRoot, paths: ['notes'] }], client, stateStore: state });
+    expect(result.counts.committed).toBe(1);
+    expect(client.calls[0][0]).toBe('begin');
+    expect(client.calls.some(([name]) => name === 'deleteSource')).toBe(false);
   });
 });

@@ -26,6 +26,41 @@ function skip(relativePath, code) {
   return { kind: 'skip', relativePath, skip: { code } };
 }
 
+function createScanMetadata() {
+  return {
+    complete: true,
+    uncertain: false,
+    reasons: [],
+    observedPaths: [],
+  };
+}
+
+function observe(scan, relativePath) {
+  if (typeof relativePath === 'string' && !scan.observedPaths.includes(relativePath)) scan.observedPaths.push(relativePath);
+}
+
+function markUncertain(scan, reason) {
+  scan.complete = false;
+  scan.uncertain = true;
+  if (!scan.reasons.includes(reason)) scan.reasons.push(reason);
+}
+
+function attachScanMetadata(output, scan) {
+  output.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+  const metadata = Object.freeze({
+    complete: scan.complete === true,
+    uncertain: scan.uncertain === true,
+    reasons: Object.freeze([...scan.reasons].sort()),
+    observedPaths: Object.freeze([...scan.observedPaths].sort()),
+  });
+  Object.defineProperties(output, {
+    files: { value: output, enumerable: false },
+    scan: { value: metadata, enumerable: false },
+    metadata: { value: metadata, enumerable: false },
+  });
+  return output;
+}
+
 function relativeInside(rootPath, candidatePath) {
   const value = relative(rootPath, candidatePath).split(sep).join('/');
   if (!value || value === '..' || value.startsWith('../') || isAbsolute(value)) {
@@ -42,14 +77,23 @@ function validateSelection(selection) {
   }
 }
 
-async function walk(rootPath, currentPath, fsImpl, output) {
+async function walk(rootPath, currentPath, fsImpl, output, scan) {
   let entries;
   try {
     entries = await fsImpl.readdir(currentPath, { withFileTypes: true });
   } catch (error) {
     const relativePath = relativeInside(rootPath, currentPath);
-    if (error?.code === 'EACCES' || error?.code === 'EPERM') output.push(skip(relativePath, 'permission_denied'));
-    else throw new IndexerFileError('discovery_failed');
+    if (error?.code === 'EACCES' || error?.code === 'EPERM') {
+      output.push(skip(relativePath, 'permission_denied'));
+      markUncertain(scan, 'permission_denied');
+    } else if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+      output.push(skip(relativePath, 'unavailable'));
+      markUncertain(scan, 'selection_unavailable');
+    } else {
+      output.push(skip(relativePath, 'discovery_failed'));
+      markUncertain(scan, 'discovery_failed');
+    }
+    observe(scan, relativePath);
     return;
   }
   for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
@@ -57,10 +101,12 @@ async function walk(rootPath, currentPath, fsImpl, output) {
     const childRelativePath = relativeInside(rootPath, child);
     if (entry.isSymbolicLink()) {
       output.push(skip(childRelativePath, 'symlink_unsupported'));
+      observe(scan, childRelativePath);
     } else if (entry.isDirectory()) {
-      await walk(rootPath, child, fsImpl, output);
+      await walk(rootPath, child, fsImpl, output, scan);
     } else if (entry.isFile()) {
       output.push({ kind: 'file', absolutePath: child, relativePath: childRelativePath });
+      observe(scan, childRelativePath);
     }
   }
 }
@@ -70,6 +116,7 @@ export async function discoverFiles({ rootPath, paths, fsImpl = DEFAULT_FS } = {
   if (!Array.isArray(paths) || paths.length === 0) throw new IndexerFileError('explicit_selection_required');
   const root = resolve(rootPath);
   const output = [];
+  const scan = createScanMetadata();
   for (const selection of paths) {
     const relativeSelection = validateSelection(selection);
     const candidate = resolve(root, relativeSelection);
@@ -78,19 +125,45 @@ export async function discoverFiles({ rootPath, paths, fsImpl = DEFAULT_FS } = {
     try {
       info = await fsImpl.lstat(candidate);
     } catch (error) {
-      if (error?.code === 'EACCES' || error?.code === 'EPERM') output.push(skip(candidateRelativePath, 'permission_denied'));
-      else throw new IndexerFileError('discovery_failed');
+      if (error?.code === 'EACCES' || error?.code === 'EPERM') {
+        output.push(skip(candidateRelativePath, 'permission_denied'));
+        markUncertain(scan, 'permission_denied');
+      } else if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+        output.push(skip(candidateRelativePath, 'unavailable'));
+        markUncertain(scan, 'selection_unavailable');
+      } else {
+        output.push(skip(candidateRelativePath, 'discovery_failed'));
+        markUncertain(scan, 'discovery_failed');
+      }
+      observe(scan, candidateRelativePath);
       continue;
     }
     if (info.isSymbolicLink()) {
       output.push(skip(candidateRelativePath, 'symlink_unsupported'));
+      observe(scan, candidateRelativePath);
     } else if (info.isDirectory()) {
-      await walk(root, candidate, fsImpl, output);
+      await walk(root, candidate, fsImpl, output, scan);
     } else if (info.isFile()) {
       output.push({ kind: 'file', absolutePath: candidate, relativePath: candidateRelativePath });
+      observe(scan, candidateRelativePath);
     }
   }
-  return output.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+  return attachScanMetadata(output, scan);
+}
+
+export async function scopeIdentityFor({ rootPath, sourceId, fsImpl = DEFAULT_FS } = {}) {
+  if (typeof rootPath !== 'string' || !isAbsolute(rootPath)) throw new IndexerFileError('root_path_required');
+  if (typeof sourceId !== 'string' || sourceId.length === 0) throw new IndexerFileError('source_id_required');
+  const root = resolve(rootPath);
+  let info = null;
+  try {
+    if (typeof fsImpl.lstat === 'function') info = await fsImpl.lstat(root);
+  } catch {
+    info = null;
+  }
+  const rootIdentity = `r-${createHash('sha256').update(`${root}\u0000${String(info?.dev ?? 'unknown')}\u0000${String(info?.ino ?? 'unknown')}`, 'utf8').digest('hex')}`;
+  const scopeIdentity = `s-${createHash('sha256').update(`${sourceId}\u0000${rootIdentity}`, 'utf8').digest('hex')}`;
+  return { rootIdentity, scopeIdentity };
 }
 
 function classifyExtension(relativePath) {
@@ -124,7 +197,7 @@ export async function readIndexableFile(file, { maxBytes = DEFAULT_MAX_FILE_BYTE
   } catch (error) {
     if (error?.code === 'EACCES' || error?.code === 'EPERM') return skip(file.relativePath, 'permission_denied');
     if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return skip(file.relativePath, 'unavailable');
-    throw new IndexerFileError('read_failed');
+    return skip(file.relativePath, 'read_failed');
   }
   if (!Number.isSafeInteger(metadata.size) || metadata.size < 0 || metadata.size > maxBytes) {
     return skip(file.relativePath, 'oversized');

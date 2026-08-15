@@ -49,4 +49,42 @@ describe('Meridian indexer local file layer', () => {
     expect(denied.skip).toMatchObject({ code: 'permission_denied' });
     expect(JSON.stringify(denied)).not.toContain(root);
   });
+
+  it('returns bounded scan metadata and marks uncertain traversal failures', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    await mkdir(join(root, 'notes'), { recursive: true });
+    await writeFile(join(root, 'notes/ok.md'), 'safe');
+
+    const files = await discoverFiles({
+      rootPath: root,
+      paths: ['notes'],
+      fsImpl: {
+        lstat: async (path) => {
+          if (path === join(root, 'notes')) return { isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false };
+          return { isDirectory: () => false, isFile: () => true, isSymbolicLink: () => false };
+        },
+        readdir: async () => {
+          const error = new Error('permission denied');
+          error.code = 'EACCES';
+          throw error;
+        },
+      },
+    });
+
+    expect(files).toEqual([expect.objectContaining({ kind: 'skip', relativePath: 'notes' })]);
+    expect(files.files).toBe(files);
+    expect(files.scan).toMatchObject({ complete: false, uncertain: true });
+    expect(files.scan.reasons).toContain('permission_denied');
+    expect(JSON.stringify(files.scan)).not.toContain(root);
+  });
+
+  it('marks a disappeared explicit selection uncertain without throwing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    const files = await discoverFiles({ rootPath: root, paths: ['gone.md'] });
+    expect(files).toEqual([expect.objectContaining({ kind: 'skip', relativePath: 'gone.md' })]);
+    expect(files.scan).toMatchObject({ complete: false, uncertain: true });
+    expect(files.scan.reasons).toContain('selection_unavailable');
+  });
 });

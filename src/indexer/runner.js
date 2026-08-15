@@ -1,14 +1,18 @@
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
-import { chunkText, discoverFiles, readIndexableFile } from './files.js';
+import { chunkText, discoverFiles, readIndexableFile, scopeIdentityFor } from './files.js';
 import {
   createBeginRequest,
   createProgressEvent,
   validateSourceId,
 } from './protocol.js';
 
-const STATE_VERSION = 1;
+const STATE_VERSION = 2;
+const LEGACY_STATE_VERSION = 1;
+const STATE_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
+const STATE_GENERATION_PATTERN = /^g-[0-9a-f]{64}$/;
+const STATE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 let runInProgress = false;
 
 export class IndexerRunError extends Error {
@@ -23,8 +27,67 @@ function clone(value) {
   return structuredClone(value);
 }
 
+function validateStateRecord(value, { legacy = false } = {}) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new IndexerRunError('state_invalid');
+  const allowed = new Set([
+    'relative_path', 'content_hash', 'generation', 'status',
+    'scope_id', 'scope_identity', 'root_identity',
+  ]);
+  if (Object.keys(value).some((key) => !allowed.has(key)) || value.status !== 'active') throw new IndexerRunError('state_invalid');
+  validateSourceId(value.scope_id ?? 'legacy-scope');
+  if (typeof value.relative_path !== 'string' || value.relative_path.startsWith('/') || value.relative_path.includes('\\') || value.relative_path.includes('..')) throw new IndexerRunError('state_invalid');
+  if (typeof value.content_hash !== 'string' || !STATE_HASH_PATTERN.test(value.content_hash)) throw new IndexerRunError('state_invalid');
+  if (typeof value.generation !== 'string' || !STATE_GENERATION_PATTERN.test(value.generation)) throw new IndexerRunError('state_invalid');
+  if (!legacy) {
+    for (const key of ['scope_id', 'scope_identity', 'root_identity']) {
+      if (value[key] !== undefined && value[key] !== null && (typeof value[key] !== 'string' || value[key].length > 128 || !STATE_ID_PATTERN.test(value[key]))) throw new IndexerRunError('state_invalid');
+    }
+  }
+  return { ...value };
+}
+
+function validatePersistedState(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || !input.sources || typeof input.sources !== 'object' || Array.isArray(input.sources)) throw new IndexerRunError('state_invalid');
+  if (input.version === LEGACY_STATE_VERSION) {
+    const state = { version: LEGACY_STATE_VERSION, sources: {} };
+    for (const [sourceId, value] of Object.entries(input.sources)) {
+      validateSourceId(sourceId);
+      state.sources[sourceId] = validateStateRecord(value, { legacy: true });
+    }
+    return state;
+  }
+  if (input.version !== STATE_VERSION) throw new IndexerRunError('state_invalid');
+  const state = { version: STATE_VERSION, sources: {} };
+  for (const [sourceId, value] of Object.entries(input.sources)) {
+    validateSourceId(sourceId);
+    state.sources[sourceId] = validateStateRecord(value);
+  }
+  return state;
+}
+
+function legacySeed(initial) {
+  if (!initial || typeof initial !== 'object' || Array.isArray(initial)) return { version: STATE_VERSION, sources: {} };
+  if (initial.version !== undefined) return initial;
+  if (Object.keys(initial).length === 0) return { version: STATE_VERSION, sources: {} };
+  return { version: LEGACY_STATE_VERSION, ...initial };
+}
+
+function migrateState(input) {
+  if (input.version === STATE_VERSION) return input;
+  const sources = {};
+  for (const [sourceId, value] of Object.entries(input.sources)) {
+    sources[sourceId] = {
+      ...value,
+      scope_id: null,
+      scope_identity: null,
+      root_identity: null,
+    };
+  }
+  return validatePersistedState({ version: STATE_VERSION, sources });
+}
+
 export function createMemoryStateStore(initial = {}) {
-  let value = validatePersistedState({ version: STATE_VERSION, sources: {}, ...initial });
+  let value = validatePersistedState(legacySeed(initial));
   return {
     async read() {
       return clone(value);
@@ -33,22 +96,6 @@ export function createMemoryStateStore(initial = {}) {
       value = validatePersistedState(next);
     },
   };
-}
-
-function validatePersistedState(input) {
-  if (!input || input.version !== STATE_VERSION || !input.sources || typeof input.sources !== 'object' || Array.isArray(input.sources)) throw new IndexerRunError('state_invalid');
-  const state = { version: STATE_VERSION, sources: {} };
-  for (const [sourceId, value] of Object.entries(input.sources)) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new IndexerRunError('state_invalid');
-    const allowed = new Set(['relative_path', 'content_hash', 'generation', 'status']);
-    if (Object.keys(value).some((key) => !allowed.has(key)) || value.status !== 'active') throw new IndexerRunError('state_invalid');
-    validateSourceId(sourceId);
-    if (typeof value.relative_path !== 'string' || value.relative_path.startsWith('/') || value.relative_path.includes('\\') || value.relative_path.includes('..')) throw new IndexerRunError('state_invalid');
-    if (typeof value.content_hash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(value.content_hash)) throw new IndexerRunError('state_invalid');
-    if (typeof value.generation !== 'string' || !/^g-[0-9a-f]{64}$/.test(value.generation)) throw new IndexerRunError('state_invalid');
-    state.sources[sourceId] = { ...value };
-  }
-  return state;
 }
 
 export function createFileStateStore(statePath) {
@@ -98,7 +145,18 @@ function derivedSourceId(scopeId, relativePath) {
 }
 
 function countShape() {
-  return { discovered: 0, unchanged: 0, committed: 0, skipped: 0, failed: 0, cancelled: 0, reconciliation_required: 0 };
+  return {
+    discovered: 0,
+    unchanged: 0,
+    committed: 0,
+    skipped: 0,
+    failed: 0,
+    cancelled: 0,
+    reconciliation_required: 0,
+    deleted: 0,
+    delete_failed: 0,
+    reconciliation_skipped: 0,
+  };
 }
 
 function safeFailureCode(error) {
@@ -125,8 +183,105 @@ function validateSource(source) {
   return source;
 }
 
+async function reconcileMissingSources({ state, source, scope, scan, client, stateStore, counts, emitFn, signal }) {
+  const scopeId = source.sourceId ?? source.source_id;
+  if (cancelled(signal)) {
+    counts.reconciliation_skipped += 1;
+    emit(emitFn, { type: 'reconciliation_skipped', sourceId: scopeId, code: 'cancelled' });
+    return { state, blocked: false, cancelled: true };
+  }
+  if (!isCompleteScan(scan)) {
+    counts.reconciliation_skipped += 1;
+    emit(emitFn, {
+      type: 'reconciliation_skipped',
+      sourceId: scopeId,
+      code: scan?.reasons?.[0] || 'incomplete_scan',
+    });
+    return { state, blocked: false };
+  }
+
+  const candidates = Object.entries(state.sources).filter(([, record]) => (
+    record?.status === 'active'
+    && record.scope_id === scopeId
+    && record.scope_identity === scope.scopeIdentity
+    && record.root_identity === scope.rootIdentity
+    && selectionContains(record.relative_path, scope.selections)
+    && !scan.observedPaths.includes(record.relative_path)
+  ));
+  let nextState = state;
+  for (const [sourceId, record] of candidates) {
+    if (cancelled(signal)) {
+      counts.reconciliation_skipped += 1;
+      emit(emitFn, { type: 'reconciliation_skipped', sourceId: scopeId, code: 'cancelled' });
+      return { state: nextState, blocked: false, cancelled: true };
+    }
+    if (typeof client.deleteSource !== 'function') {
+      counts.delete_failed += 1;
+      counts.reconciliation_required += 1;
+      emit(emitFn, { type: 'source_delete_failed', sourceId, relativePath: record.relative_path, code: 'remote_failed' });
+      return { state: nextState, blocked: true };
+    }
+    try {
+      const acknowledgement = await client.deleteSource({ sourceId });
+      if (acknowledgement?.ok === false) throw new IndexerRunError('remote_failed');
+    } catch (error) {
+      counts.delete_failed += 1;
+      counts.reconciliation_required += 1;
+      emit(emitFn, { type: 'source_delete_failed', sourceId, relativePath: record.relative_path, code: safeReconciliationCode(error) });
+      continue;
+    }
+    const candidateState = clone(nextState);
+    delete candidateState.sources[sourceId];
+    try {
+      await stateStore.write(candidateState);
+    } catch {
+      counts.delete_failed += 1;
+      counts.reconciliation_required += 1;
+      emit(emitFn, { type: 'source_delete_failed', sourceId, relativePath: record.relative_path, code: 'state_reconciliation_required' });
+      return { state: nextState, blocked: true };
+    }
+    nextState = candidateState;
+    counts.deleted += 1;
+    emit(emitFn, { type: 'source_deleted', sourceId, relativePath: record.relative_path });
+  }
+  return { state: nextState, blocked: false };
+}
+
 function stateKey(sourceId) {
   return sourceId;
+}
+
+const UNCERTAIN_SCAN_CODES = new Set(['permission_denied', 'unavailable', 'read_failed', 'discovery_failed']);
+
+function selectionContains(relativePath, selections) {
+  return selections.some((selection) => relativePath === selection || relativePath.startsWith(`${selection}/`));
+}
+
+function normalizedSelections(paths) {
+  return [...new Set(paths.map((value) => {
+    try {
+      return value;
+    } catch {
+      return value;
+    }
+  }))].sort();
+}
+
+function markScanUncertain(scan, reason) {
+  if (!scan || typeof scan !== 'object') return;
+  scan.complete = false;
+  scan.uncertain = true;
+  if (Array.isArray(scan.reasons) && !scan.reasons.includes(reason)) scan.reasons.push(reason);
+}
+
+function isCompleteScan(scan) {
+  return scan?.complete === true && scan?.uncertain !== true;
+}
+
+function safeReconciliationCode(error) {
+  return ['remote_failed', 'remote_unavailable', 'core_token_missing', 'remote_url_invalid'].includes(error?.code)
+    ? 'remote_failed'
+    : 'state_reconciliation_required';
 }
 
 export async function runOnce({
@@ -151,7 +306,7 @@ export async function runOnce({
   let state;
   try {
     try {
-      state = await stateStore.read();
+      state = migrateState(await stateStore.read());
     } catch {
       throw new IndexerRunError('state_unavailable');
     }
@@ -166,12 +321,24 @@ export async function runOnce({
     for (const source of sources) {
       if (cancelled(signal)) return finish('cancelled');
       const scopeId = source.sourceId ?? source.source_id;
-      const entries = await discoverFiles({ rootPath: source.rootPath, paths: source.paths, fsImpl: fileSystem });
+      const scope = {
+        ...(await scopeIdentityFor({ rootPath: source.rootPath, sourceId: scopeId, fsImpl: fileSystem })),
+        selections: normalizedSelections(source.paths),
+      };
+      const discovered = await discoverFiles({ rootPath: source.rootPath, paths: source.paths, fsImpl: fileSystem });
+      const entries = discovered.files ?? discovered;
+      const scan = {
+        complete: discovered.scan?.complete === true,
+        uncertain: discovered.scan?.uncertain === true,
+        reasons: [...(discovered.scan?.reasons || [])],
+        observedPaths: [...(discovered.scan?.observedPaths || entries.map((entry) => entry.relativePath))],
+      };
       for (const entry of entries) {
         if (cancelled(signal)) return finish('cancelled');
         counts.discovered += 1;
         if (entry.kind === 'skip') {
           counts.skipped += 1;
+          if (UNCERTAIN_SCAN_CODES.has(entry.skip.code)) markScanUncertain(scan, entry.skip.code);
           emit(emitFn, { type: 'file_skipped', sourceId: derivedSourceId(scopeId, entry.relativePath), relativePath: entry.relativePath, code: entry.skip.code });
           continue;
         }
@@ -179,19 +346,22 @@ export async function runOnce({
         try {
           file = await readIndexableFile(entry, { maxBytes, fsImpl: fileSystem, rootPath: source.rootPath });
         } catch {
+          markScanUncertain(scan, 'read_failed');
           counts.skipped += 1;
-          emit(emitFn, { type: 'file_skipped', sourceId: derivedSourceId(scopeId, entry.relativePath), relativePath: entry.relativePath, code: 'unavailable' });
+          emit(emitFn, { type: 'file_skipped', sourceId: derivedSourceId(scopeId, entry.relativePath), relativePath: entry.relativePath, code: 'read_failed' });
           continue;
         }
         if (file.kind === 'skip') {
           counts.skipped += 1;
+          if (UNCERTAIN_SCAN_CODES.has(file.skip.code)) markScanUncertain(scan, file.skip.code);
           emit(emitFn, { type: 'file_skipped', sourceId: derivedSourceId(scopeId, file.relativePath), relativePath: file.relativePath, code: file.skip.code });
           continue;
         }
         const sourceId = derivedSourceId(scopeId, file.relativePath);
         const previous = state.sources[stateKey(sourceId)];
         emit(emitFn, { type: 'file_started', sourceId, relativePath: file.relativePath });
-        if (!source.rebuild && previous?.status === 'active' && previous.relative_path === file.relativePath && previous.content_hash === file.contentHash) {
+        const sameScope = !previous?.scope_identity || previous.scope_identity === scope.scopeIdentity;
+        if (!source.rebuild && sameScope && previous?.status === 'active' && previous.relative_path === file.relativePath && previous.content_hash === file.contentHash) {
           counts.unchanged += 1;
           emit(emitFn, { type: 'file_unchanged', sourceId, relativePath: file.relativePath });
           continue;
@@ -237,6 +407,9 @@ export async function runOnce({
             content_hash: file.contentHash,
             generation,
             status: 'active',
+            scope_id: scopeId,
+            scope_identity: scope.scopeIdentity,
+            root_identity: scope.rootIdentity,
           };
           try {
             await stateStore.write(nextState);
@@ -259,6 +432,13 @@ export async function runOnce({
           emit(emitFn, { type: 'source_failed', sourceId, relativePath: file.relativePath, generation, code: safeFailureCode(error) });
         }
       }
+      const reconciliation = await reconcileMissingSources({ state, source, scope, scan, client, stateStore, counts, emitFn, signal });
+      state = reconciliation.state;
+      if (reconciliation.cancelled) {
+        counts.cancelled += 1;
+        return finish('cancelled');
+      }
+      if (reconciliation.blocked) return finish('reconciliation_required');
     }
     const status = counts.reconciliation_required > 0
       ? 'reconciliation_required'
