@@ -104,6 +104,38 @@ describe('Cloudflare API transport', () => {
     expect(error.message).not.toContain(responseDetail);
   });
 
+  it('rejects a successful D1 DELETE envelope that omits result', async () => {
+    const client = createCloudflareApiClient({
+      accountId: ACCOUNT_ID,
+      tokenProvider: async () => randomUUID(),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return { errors: [], messages: [], success: true };
+        },
+      }),
+    });
+
+    await expect(client.deleteD1({ providerId: D1_ID })).rejects.toMatchObject({ code: 'provider_response_invalid' });
+  });
+
+  it('rejects a successful Vectorize DELETE envelope that omits result', async () => {
+    const client = createCloudflareApiClient({
+      accountId: ACCOUNT_ID,
+      tokenProvider: async () => randomUUID(),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return { errors: [], messages: [], success: true };
+        },
+      }),
+    });
+
+    await expect(client.deleteVectorize({ providerId: INDEX_NAME })).rejects.toMatchObject({ code: 'provider_response_invalid' });
+  });
+
   it('keeps the request deadline through stalled response JSON parsing', async () => {
     const bodyDetail = ['stalled', 'response', 'private'].join('-');
     const client = createCloudflareApiClient({

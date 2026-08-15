@@ -61,7 +61,7 @@ function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function isSuccessfulEnvelope(envelope, method) {
+function isSuccessfulEnvelope(envelope, responseContract) {
   if (
     !isObject(envelope) ||
     envelope.success !== true ||
@@ -69,7 +69,7 @@ function isSuccessfulEnvelope(envelope, method) {
     envelope.errors.length > 0 ||
     !Array.isArray(envelope.messages)
   ) return false;
-  return Object.prototype.hasOwnProperty.call(envelope, 'result') || method === 'DELETE';
+  return Object.prototype.hasOwnProperty.call(envelope, 'result') || responseContract === 'worker-delete';
 }
 
 export function createCloudflareApiClient({
@@ -83,7 +83,7 @@ export function createCloudflareApiClient({
   if (typeof fetchImpl !== 'function') invalidConfiguration('provider_fetch_unavailable');
   if (!Number.isInteger(fetchTimeoutMs) || fetchTimeoutMs <= 0) invalidConfiguration('provider_timeout_invalid');
 
-  async function request(method, path, body) {
+  async function request(method, path, body, responseContract = 'result-required') {
     const controller = new AbortController();
     let timer;
     const timeoutError = new CloudflareApiError('provider_timeout', { retryable: true });
@@ -151,7 +151,7 @@ export function createCloudflareApiClient({
         if (error === timeoutError) throw error;
         throw new CloudflareApiError('provider_response_invalid', { status });
       }
-      if (!isSuccessfulEnvelope(envelope, method)) {
+      if (!isSuccessfulEnvelope(envelope, responseContract)) {
         throw new CloudflareApiError('provider_response_invalid', { status });
       }
       return envelope.result;
@@ -173,7 +173,7 @@ export function createCloudflareApiClient({
       return request('GET', workerPath(valueOf(input, 'providerId')));
     },
     deleteWorker(input) {
-      return request('DELETE', workerPath(valueOf(input, 'providerId')));
+      return request('DELETE', workerPath(valueOf(input, 'providerId')), undefined, 'worker-delete');
     },
     inspectD1(input) {
       return request('GET', d1Path(valueOf(input, 'providerId')));

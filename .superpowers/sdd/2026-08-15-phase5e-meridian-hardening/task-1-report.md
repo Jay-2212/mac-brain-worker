@@ -299,3 +299,60 @@ No live Wrangler, Cloudflare, or other provider call was made. The remaining
 concern is that live Wrangler profile/keychain behavior remains unexercised;
 the cancellation contract is covered through the deterministic process-runner
 seam and the default token-provider path.
+
+## Fix round 3
+
+### Finding addressed
+
+- I1: `cloudflare-api.js` previously accepted any successful `DELETE` envelope
+  without a `result`, so documented-but-malformed missing-result responses from
+  D1 and Vectorize were treated as successful destructive operations. The
+  response contract is now endpoint-aware: only Worker DELETE opts into the
+  documented no-`result` envelope, while D1 and Vectorize DELETE retain the
+  result-required contract. Non-success, error, and malformed envelopes remain
+  fail-closed.
+
+### Files changed
+
+- `provisioning/cloudflare-api.js`
+- `test/cloudflare-api.test.js`
+- This report
+
+### TDD and verification
+
+The two endpoint-specific regressions were first run red:
+
+```text
+npm test -- test/cloudflare-api.test.js
+Result: exit 1. The suite had 8 passing and 2 failing tests. Both new tests
+failed because the missing-result D1 and Vectorize DELETE promises resolved
+undefined instead of rejecting with provider_response_invalid.
+```
+
+After the minimal endpoint-aware implementation:
+
+```text
+npm test -- test/cloudflare-api.test.js
+Result: 1 file passed, 10 tests passed. The existing successful missing-result
+Worker DELETE test remained green.
+
+npm test -- test/cloudflare-api.test.js test/wrangler-provider.test.js
+Result: 2 files passed, 43 tests passed.
+
+npm test
+Result: 26 files passed, 314 tests passed.
+
+npm run typecheck
+Result: exit 0.
+
+node --check provisioning/cloudflare-api.js
+Result: exit 0.
+
+git diff --check
+Result: exit 0 with no whitespace errors.
+```
+
+No live Wrangler, Cloudflare, or other provider call was made. The remaining
+concern is that live response compatibility is still unexercised; the Worker,
+D1, and Vectorize envelope distinctions are covered by deterministic injected
+transport tests only.
