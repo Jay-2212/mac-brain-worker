@@ -864,6 +864,104 @@ describe('ownership-safe rollback', () => {
     expect(provider.resources.vectorize).toEqual([]);
   });
 
+  it.each([
+    ['name', (owned) => ({ ...owned, providerId: 'pre-existing-d1-id' })],
+    ['provider ID', (owned) => ({ ...owned, name: 'pre-existing-db' })],
+  ])('does not trust terminal rolled_back completion when transaction-owned resource overlaps pre-existing snapshot by %s', async (_match, makePreExisting) => {
+    const transactionId = `tx-rollback-terminal-pre-existing-${_match.replace(' ', '-')}`;
+    const owned = {
+      kind: 'd1',
+      name: materializeResourceNames(MANIFEST, transactionId).d1.name,
+      providerId: 'owned-d1-id',
+      createdByTransaction: true,
+    };
+    const preExisting = makePreExisting(owned);
+    const provider = new FakeProvider({ preExisting: { d1: [preExisting] } });
+    const store = memoryStore();
+    const baseLedger = createLedger({
+      transactionId,
+      manifest: MANIFEST,
+      account: ACCOUNT,
+      inventory: { worker: null, d1: [preExisting], vectorize: [] },
+      now: '2026-08-14T12:00:00.000Z',
+    });
+    const createdLedger = signedCreateLedger(baseLedger, 'd1', owned);
+    const terminalLedger = resignLedger({
+      ...createdLedger,
+      mutations: [
+        ...createdLedger.mutations,
+        {
+          operation: 'delete-d1',
+          status: 'succeeded',
+          classification: 'delete_succeeded',
+          resource: clone(owned),
+          recordedAt: '2026-08-14T12:00:03.000Z',
+        },
+      ],
+      rollback: {
+        state: 'rolled_back',
+        actions: [{ resource: 'd1', name: owned.name, providerId: owned.providerId, state: 'deleted' }],
+      },
+      updatedAt: '2026-08-14T12:00:03.000Z',
+    });
+
+    const result = await rollback({ ledger: terminalLedger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+
+    expect(result.rollback.state).toBe('blocked');
+    expect(result.rollback.actions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ resource: 'd1', state: 'pre_existing_resource' }),
+    ]));
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'inspect-d1')).toBe(false);
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'delete-d1')).toBe(false);
+  });
+
+  it('fails closed on a successful delete completion marker without a durable resource', async () => {
+    const transactionId = 'tx-rollback-missing-delete-resource';
+    const owned = {
+      kind: 'd1',
+      name: materializeResourceNames(MANIFEST, transactionId).d1.name,
+      providerId: 'owned-d1-id',
+      createdByTransaction: true,
+    };
+    const provider = new FakeProvider();
+    const store = memoryStore();
+    const baseLedger = createLedger({
+      transactionId,
+      manifest: MANIFEST,
+      account: ACCOUNT,
+      inventory: { worker: null, d1: [], vectorize: [] },
+      now: '2026-08-14T12:00:00.000Z',
+    });
+
+    expect(() => recordMutation(baseLedger, {
+      operation: 'delete-d1',
+      status: 'succeeded',
+      classification: 'delete_succeeded',
+    }, '2026-08-14T12:00:03.000Z')).toThrow(/resource/i);
+
+    const createdLedger = signedCreateLedger(baseLedger, 'd1', owned);
+    const invalidLedger = resignLedger({
+      ...createdLedger,
+      mutations: [
+        ...createdLedger.mutations,
+        {
+          operation: 'delete-d1',
+          status: 'succeeded',
+          classification: 'delete_succeeded',
+          recordedAt: '2026-08-14T12:00:03.000Z',
+        },
+      ],
+      rollback: {
+        state: 'rolled_back',
+        actions: [{ resource: 'd1', name: owned.name, providerId: owned.providerId, state: 'deleted' }],
+      },
+      updatedAt: '2026-08-14T12:00:03.000Z',
+    });
+
+    await expect(rollback({ ledger: invalidLedger, provider, ledgerStore: store })).rejects.toMatchObject({ code: 'ledger_integrity_invalid' });
+    expect(provider.calls).toEqual([]);
+  });
+
   it('deletes only exact transaction-owned resources and is idempotent', async () => {
     const provider = new FakeProvider();
     const store = memoryStore();

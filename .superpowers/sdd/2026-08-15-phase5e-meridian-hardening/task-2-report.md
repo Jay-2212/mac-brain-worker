@@ -254,3 +254,48 @@ exit 0
 git diff --check
 exit 0
 ```
+
+## Fix round 4
+
+The two remaining rollback-state findings from `task-2-rereview-3.md` are
+closed on the requested worktree. No live Wrangler, Cloudflare, or other
+provider call was made.
+
+### Fixes
+
+1. Terminal rollback completion now rejects a transaction-owned resource when
+   it overlaps the immutable `preExisting` snapshot by name or provider ID.
+   Valid terminal rollback and exact-absence proofs remain accepted, while a
+   contradictory `rolled_back` state falls through to the pre-existing guard
+   and is recorded as blocked without inspection or deletion.
+2. Successful `delete-*` mutations now require a kind-matching durable
+   resource with name and provider ID in the ledger schema. The successful
+   delete matcher also returns false for absent, non-object, array, or
+   canonicalization-invalid resources, forcing exact cleanup or failing closed
+   instead of throwing from `canonicalJson(undefined)`.
+
+### Regression coverage
+
+- Terminal `rolled_back` completion is rejected for both pre-existing name and
+  provider-ID overlap forms.
+- A successful delete marker without a resource is rejected by ledger mutation
+  validation and by rollback integrity handling before provider work.
+
+### Verification
+
+```text
+npm test -- test/provisioner.test.js test/provisioning-ledger.test.js test/wrangler-provider.test.js
+3 files passed, 124 tests passed
+
+npm test
+26 files passed, 359 tests passed
+
+npm run typecheck
+exit 0
+
+node --check provisioning/ledger.js && node --check provisioning/provisioner.js
+exit 0
+
+git diff --check
+exit 0
+```

@@ -156,6 +156,7 @@ function assertMutationShape(mutation, field = 'mutation') {
     throw new Error(`${field}.classification is invalid`);
   }
   const createKind = mutation.operation.match(/^create-(worker|d1|vectorize)$/)?.[1];
+  const deleteKind = mutation.operation.match(/^delete-(worker|d1|vectorize)$/)?.[1];
   if (createKind && mutation.status === 'succeeded' && (!mutation.resource || typeof mutation.resource !== 'object' || Array.isArray(mutation.resource))) {
     throw new Error(`${field}.resource is required for a successful create`);
   }
@@ -165,9 +166,18 @@ function assertMutationShape(mutation, field = 'mutation') {
   if (createKind && mutation.status === 'succeeded' && mutation.resource.createdByTransaction !== true) {
     throw new Error(`${field}.resource must be transaction-owned`);
   }
+  if (deleteKind && mutation.status === 'succeeded' && (!mutation.resource || typeof mutation.resource !== 'object' || Array.isArray(mutation.resource))) {
+    throw new Error(`${field}.resource is required for a successful delete`);
+  }
+  if (deleteKind && mutation.status === 'succeeded' && mutation.resource.kind !== deleteKind) {
+    throw new Error(`${field}.resource.kind must match ${deleteKind}`);
+  }
+  if (deleteKind && mutation.status === 'succeeded' && typeof mutation.resource.name !== 'string') {
+    throw new Error(`${field}.resource.name is required for a successful delete`);
+  }
   assertResourceShape(mutation.resource, `${field}.resource`, {
-    requireProviderId: Boolean(createKind && mutation.status === 'succeeded'),
-    requireDurableWorkerId: createKind === 'worker' && mutation.status === 'succeeded',
+    requireProviderId: Boolean((createKind || deleteKind) && mutation.status === 'succeeded'),
+    requireDurableWorkerId: (createKind === 'worker' || deleteKind === 'worker') && mutation.status === 'succeeded',
   });
   if (mutation.reason !== undefined) assertSafeText(mutation.reason, `${field}.reason`);
   if (mutation.recordedAt !== undefined) assertBoundedIsoTimestamp(mutation.recordedAt, `${field}.recordedAt`);

@@ -721,17 +721,27 @@ function matchingDeleteClassification(state) {
 function hasMatchingSuccessfulDelete(ledger, kind, owned, action) {
   const classification = matchingDeleteClassification(action?.state);
   if (!classification) return false;
-  return ledger.mutations.some((mutation) => (
-    mutation.operation === `delete-${kind}`
-    && mutation.status === 'succeeded'
-    && mutation.classification === classification
-    && canonicalJson(mutation.resource) === canonicalJson(owned)
-  ));
+  return ledger.mutations.some((mutation) => {
+    if (
+      mutation.operation !== `delete-${kind}`
+      || mutation.status !== 'succeeded'
+      || mutation.classification !== classification
+      || !mutation.resource
+      || typeof mutation.resource !== 'object'
+      || Array.isArray(mutation.resource)
+    ) return false;
+    try {
+      return canonicalJson(mutation.resource) === canonicalJson(owned);
+    } catch {
+      return false;
+    }
+  });
 }
 
 function rollbackActionMatchesCompletion(ledger, kind, action) {
   const owned = ledger.created[kind];
   if (!validTransactionOwnedResource(ledger, kind, owned)) return false;
+  if (preExistingResource(ledger, kind, owned)) return false;
   if (action?.resource !== kind || action.name !== owned.name || action.providerId !== owned.providerId) return false;
   if (kind === 'vectorize' && (action.dimensions !== owned.dimensions || action.metric !== owned.metric)) return false;
   return hasMatchingSuccessfulDelete(ledger, kind, owned, action);
