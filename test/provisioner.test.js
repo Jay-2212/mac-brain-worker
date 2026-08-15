@@ -672,6 +672,25 @@ describe('transactional provisioning', () => {
     expect(provider.calls).toEqual([]);
   });
 
+  it('requires a fresh transaction ID before ledger loading or any provider call', async () => {
+    const provider = new FakeProvider();
+    const baseStore = memoryStore();
+    const loadCalls = [];
+    const store = {
+      ...baseStore,
+      async load(...args) {
+        loadCalls.push(args);
+        return baseStore.load(...args);
+      },
+    };
+    const request = options(provider, store, 'tx-missing-fresh-id');
+    request.transactionId = undefined;
+
+    await expect(provision(request)).rejects.toThrow(/transactionId/i);
+    expect(loadCalls).toEqual([]);
+    expect(provider.calls).toEqual([]);
+  });
+
   it.each([
     ['name', (resource) => ({ ...resource, providerId: 'pre-existing-provider-id' })],
     ['provider ID', (resource) => ({ ...resource, name: 'pre-existing-index' })],
@@ -1146,6 +1165,68 @@ describe('ownership-safe rollback', () => {
     expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'delete-d1')).toBe(false);
   });
 
+  it('does not use successful delete evidence recorded before the matching create', async () => {
+    const transactionId = 'tx-rollback-delete-before-create';
+    const owned = {
+      kind: 'd1',
+      name: materializeResourceNames(MANIFEST, transactionId).d1.name,
+      providerId: 'owned-d1-id',
+      createdByTransaction: true,
+    };
+    const provider = new FakeProvider();
+    provider.resources.d1.push(clone(owned));
+    const baseLedger = createLedger({
+      transactionId,
+      manifest: MANIFEST,
+      account: ACCOUNT,
+      inventory: { worker: null, d1: [], vectorize: [] },
+      now: '2026-08-14T12:00:00.000Z',
+    });
+    const temporallyInvalidLedger = resignLedger({
+      ...baseLedger,
+      created: { ...baseLedger.created, d1: clone(owned) },
+      mutations: [
+        {
+          operation: 'delete-d1',
+          status: 'succeeded',
+          classification: 'delete_succeeded',
+          resource: clone(owned),
+          recordedAt: '2026-08-14T12:00:01.000Z',
+        },
+        {
+          operation: 'create-d1',
+          status: 'started',
+          classification: 'create_intent',
+          resource: { kind: 'd1', name: owned.name },
+          recordedAt: '2026-08-14T12:00:02.000Z',
+        },
+        {
+          operation: 'create-d1',
+          status: 'succeeded',
+          classification: 'create_succeeded',
+          resource: clone(owned),
+          recordedAt: '2026-08-14T12:00:03.000Z',
+        },
+      ],
+      rollback: {
+        state: 'rolled_back',
+        actions: [{ resource: 'd1', name: owned.name, providerId: owned.providerId, state: 'deleted' }],
+      },
+      updatedAt: '2026-08-14T12:00:03.000Z',
+    });
+
+    const result = await rollback({ ledger: temporallyInvalidLedger, provider, ledgerStore: memoryStore(), clock: () => '2026-08-15T12:01:00.000Z' });
+
+    expect(result.rollback.state).toBe('rolled_back');
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'inspect-d1')).toBe(true);
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'delete-d1')).toBe(true);
+    const createSuccessIndex = result.mutations.findIndex((mutation) => mutation.operation === 'create-d1' && mutation.status === 'succeeded');
+    const deleteSuccessIndexes = result.mutations
+      .map((mutation, index) => mutation.operation === 'delete-d1' && mutation.status === 'succeeded' ? index : -1)
+      .filter((index) => index >= 0);
+    expect(deleteSuccessIndexes.at(-1)).toBeGreaterThan(createSuccessIndex);
+  });
+
   it('blocks rollback when a created marker has no matching succeeded creation mutation', async () => {
     const transactionId = 'tx-rollback-004';
     const names = materializeResourceNames(MANIFEST, transactionId);
@@ -1171,6 +1252,27 @@ describe('ownership-safe rollback', () => {
 
     expect(result.rollback.state).toBe('blocked');
     expect(result.rollback.actions).toEqual([expect.objectContaining({ resource: 'd1', state: 'ownership_unproven' })]);
+  });
+
+  it.each(['rolled_back', 'blocked'])('does not trust a %s terminal state with an unresolved create intent', async (terminalState) => {
+    const transactionId = `tx-rollback-terminal-pending-${terminalState}`;
+    const provider = new FakeProvider();
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+    const pendingLedger = recordMutation(ledger, {
+      operation: 'create-d1',
+      status: 'started',
+      resource: { name: materializeResourceNames(MANIFEST, transactionId).d1.name },
+    }, '2026-08-14T12:00:01.000Z');
+    const terminalLedger = updateLedger(pendingLedger, {
+      rollback: { state: terminalState, actions: [] },
+    }, '2026-08-14T12:00:02.000Z');
+    const store = memoryStore();
+
+    const result = await rollback({ ledger: terminalLedger, provider, ledgerStore: store, clock: () => '2026-08-15T12:01:00.000Z' });
+
+    expect(result.rollback.state).toBe('blocked');
+    expect(result.rollback.actions).toEqual([expect.objectContaining({ resource: 'd1', state: 'ownership_unproven' })]);
+    expect(provider.calls).toEqual(['identify']);
   });
 
   it('blocks rollback when a Vectorize create intent has no durable provider result', async () => {

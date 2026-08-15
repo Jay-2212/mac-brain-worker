@@ -299,3 +299,56 @@ exit 0
 git diff --check
 exit 0
 ```
+
+## Fix round 5
+
+The three remaining important findings from `task-2-rereview-4.md` are
+addressed in the requested worktree. No Wrangler, Cloudflare, network, or
+other live provider call was made.
+
+### Fixes
+
+1. Fresh provisioning now calls `validateTransactionId` whenever no explicit
+   ledger is supplied, including when `transactionId` is undefined. The
+   validation occurs before ledger loading, artifact/provider work, or any
+   `identify`, capability, or inventory call. Direct valid-ledger resume and
+   explicit transaction mismatch handling remain unchanged.
+2. Rollback terminal shortcuts now fail closed when any resource kind has a
+   pending or ambiguous create intent without durable ownership. The normal
+   rollback loop records `ownership_unproven` and transitions to `blocked`
+   instead of returning a forged `rolled_back` or `blocked` state.
+3. Rollback completion proof now requires the matching successful delete or
+   exact-absence mutation to follow the latest matching successful create.
+   `delete_succeeded` additionally requires a matching post-create
+   `delete_intent`; exact `delete_absent` remains valid without a started
+   delete intent. Non-object or missing mutation resources remain non-matches,
+   forcing exact cleanup or a fail-closed result.
+
+### Regression coverage
+
+- A fresh request without `transactionId` asserts zero ledger-load and
+  provider calls.
+- Terminal `rolled_back` and `blocked` ledgers with an unresolved D1 create
+  intent must record `ownership_unproven` and remain blocked.
+- A signed ledger with successful D1 delete evidence before its matching
+  create must perform fresh exact inspection/deletion and record a new
+  post-create successful delete before completing.
+
+### Verification
+
+```text
+npm test -- test/provisioner.test.js test/provisioning-ledger.test.js test/wrangler-provider.test.js
+3 files passed, 128 tests passed
+
+npm test
+26 files passed, 363 tests passed
+
+npm run typecheck
+exit 0
+
+node --check provisioning/ledger.js && node --check provisioning/provisioner.js
+exit 0
+
+git diff --check
+exit 0
+```

@@ -71,6 +71,29 @@ function hasSucceededCreation(ledger, kind, resource) {
   ));
 }
 
+function exactMutationResourceMatches(resource, expected) {
+  if (!resource || typeof resource !== 'object' || Array.isArray(resource)) return false;
+  try {
+    return canonicalJson(resource) === canonicalJson(expected);
+  } catch {
+    return false;
+  }
+}
+
+function matchingSuccessfulCreateIndex(ledger, kind, owned) {
+  let matchingIndex = -1;
+  ledger.mutations.forEach((mutation, index) => {
+    if (
+      mutation.operation === `create-${kind}`
+      && mutation.status === 'succeeded'
+      && exactMutationResourceMatches(mutation.resource, owned)
+    ) {
+      matchingIndex = index;
+    }
+  });
+  return matchingIndex;
+}
+
 function createIntentResource(kind, resource) {
   return {
     kind,
@@ -660,7 +683,7 @@ async function provisionInternal(options) {
 
 export async function provision(options) {
   const transactionId = options?.transactionId;
-  if (transactionId !== undefined && !options?.ledger) validateTransactionId(transactionId);
+  if (!options?.ledger) validateTransactionId(transactionId);
   const existingLedger = options?.ledger || (options?.ledgerStore && typeof options.ledgerStore.load === 'function' && transactionId ? await options.ledgerStore.load(transactionId) : null);
   if (existingLedger && transactionId && existingLedger.transactionId !== transactionId) {
     throw new ProvisioningError('transaction_id_mismatch', 'resume');
@@ -721,21 +744,35 @@ function matchingDeleteClassification(state) {
 function hasMatchingSuccessfulDelete(ledger, kind, owned, action) {
   const classification = matchingDeleteClassification(action?.state);
   if (!classification) return false;
-  return ledger.mutations.some((mutation) => {
+  const createIndex = matchingSuccessfulCreateIndex(ledger, kind, owned);
+  if (createIndex < 0) return false;
+  return ledger.mutations.some((mutation, mutationIndex) => {
     if (
       mutation.operation !== `delete-${kind}`
       || mutation.status !== 'succeeded'
       || mutation.classification !== classification
+      || mutationIndex <= createIndex
       || !mutation.resource
       || typeof mutation.resource !== 'object'
       || Array.isArray(mutation.resource)
     ) return false;
-    try {
-      return canonicalJson(mutation.resource) === canonicalJson(owned);
-    } catch {
-      return false;
-    }
+    if (!exactMutationResourceMatches(mutation.resource, owned)) return false;
+    if (classification === 'delete_absent') return true;
+    return ledger.mutations.some((candidate, candidateIndex) => (
+      candidateIndex > createIndex
+      && candidateIndex < mutationIndex
+      && candidate.operation === `delete-${kind}`
+      && candidate.status === 'started'
+      && candidate.classification === 'delete_intent'
+      && exactMutationResourceMatches(candidate.resource, owned)
+    ));
   });
+}
+
+function hasUnresolvedCreateWithoutOwnership(ledger) {
+  return ['vectorize', 'd1', 'worker'].some((kind) => (
+    !ledger.created[kind] && pendingCreateIntent(ledger, kind)
+  ));
 }
 
 function rollbackActionMatchesCompletion(ledger, kind, action) {
@@ -762,6 +799,7 @@ function unboundRollbackCompletion(ledger) {
 }
 
 function canReturnRollbackTerminal(ledger) {
+  if (hasUnresolvedCreateWithoutOwnership(ledger)) return false;
   if (unboundRollbackCompletion(ledger)) return false;
   if (ledger.rollback.state === 'blocked') return true;
   if (ledger.rollback.state !== 'rolled_back') return false;
