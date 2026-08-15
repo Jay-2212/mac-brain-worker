@@ -173,6 +173,31 @@ describe('Meridian control protocol', () => {
     expect((await store.read()).sources).not.toHaveProperty('remote-a');
   });
 
+  it('does not consume a pending probe-cleanup record through ordinary scope deletion', async () => {
+    const store = createMemoryStateStore({
+      version: 2,
+      sources: {
+        'probe-pending': {
+          relative_path: 'meridian-probe-cleanup',
+          content_hash: HASH,
+          generation: GENERATION,
+          status: 'active',
+          scope_id: 'probe-cleanup-v1',
+          scope_identity: 'probe-cleanup-v1',
+          root_identity: 'probe-cleanup-v1',
+        },
+      },
+    });
+    const deleteSource = vi.fn(async () => ({ ok: true }));
+    const result = await dispatchControl({ control_version: '1.0.0', action: 'delete-source', scopeId: 'probe-cleanup-v1' }, {
+      stateStore: store,
+      client: { deleteSource },
+    });
+    expect(result).toMatchObject({ status: 'completed', counts: { matched: 0, deleted: 0, failed: 0 } });
+    expect(deleteSource).not.toHaveBeenCalled();
+    expect((await store.read()).sources['probe-pending']).toBeDefined();
+  });
+
   it('requires explicit delete-all confirmation and clears local state only after Core purge', async () => {
     const store = stateStore({ 'remote-a': 'scope-a' });
     await expect(dispatchControl({ control_version: '1.0.0', action: 'delete-all' }, { stateStore: store, client: { purge: vi.fn() } })).rejects.toMatchObject({ code: 'confirmation_required' });

@@ -365,9 +365,12 @@ async function probe(request, dependencies) {
       || (components && ['d1', 'migrations', 'vectorize', 'ai'].every((key) => components[key]?.ok === true));
     if (!diagnosticsOk) throw new ControlError('not_ready');
     readiness.diagnostics = 'ok';
-    await client.begin(createBeginRequest({ sourceId, generation, relativePath: PROBE_RELATIVE_PATH, displayName: PROBE_RELATIVE_PATH, modifiedAt: '0', contentHash, expectedChunks: 1 }));
-    await client.ingest({ sourceId, generation, chunks: [{ ordinal: 0, text: PROBE_TEXT }] });
-    await client.commit({ sourceId, generation });
+    await client.begin({
+      ...createBeginRequest({ sourceId, generation, relativePath: PROBE_RELATIVE_PATH, displayName: PROBE_RELATIVE_PATH, modifiedAt: '0', contentHash, expectedChunks: 1 }),
+      signal: dependencies.signal,
+    });
+    await client.ingest({ sourceId, generation, chunks: [{ ordinal: 0, text: PROBE_TEXT }], signal: dependencies.signal });
+    await client.commit({ sourceId, generation, signal: dependencies.signal });
     readiness.ingest = 'ok';
     const search = await bodyOf(await client.search({ query: PROBE_QUERY, topK: 5, signal: dependencies.signal }));
     const results = Array.isArray(search?.results) ? search.results : [];
@@ -412,7 +415,11 @@ async function deleteSource(request, dependencies) {
   } catch {
     throw new ControlError('state_unavailable');
   }
-  const candidates = Object.entries(state?.sources ?? {}).filter(([, record]) => record?.status === 'active' && record.scope_id === scopeId);
+  const candidates = Object.entries(state?.sources ?? {}).filter(([, record]) => (
+    record?.status === 'active'
+    && record.scope_id === scopeId
+    && !(record.scope_id === PROBE_CLEANUP_SCOPE && record.scope_identity === PROBE_CLEANUP_SCOPE && record.relative_path === PROBE_CLEANUP_PATH)
+  ));
   const nextState = structuredClone(state);
   let deleted = 0;
   let failed = 0;
