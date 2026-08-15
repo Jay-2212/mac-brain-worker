@@ -246,3 +246,56 @@ Result: exit 0 with no whitespace errors.
 - The worktree was checked out at the requested HEAD, but its actual branch
   name was `phase5e/meridian-hardening` rather than the `phase5/meridian-hardening`
   name stated in the task. No branch ref was renamed during this fix round.
+
+## Fix round 2
+
+### Finding addressed
+
+- I2: The Cloudflare API deadline already aborts token acquisition, but the
+  default `readWranglerToken` → `invoke` → `createProcessRunner` path dropped
+  that signal. A hanging `wrangler auth token --json` child could therefore
+  outlive the returned `provider_timeout`. `AbortSignal` is now propagated
+  through those layers and passed to Node’s supported child-process `spawn`
+  cancellation mechanism, which terminates the child and lets the runner
+  settle. Safe environment filtering, secret redaction, and all existing
+  noninteractive command arguments remain unchanged.
+
+### Files changed
+
+- `provisioning/wrangler-provider.js`
+- `test/wrangler-provider.test.js`
+- This report
+
+### TDD and verification
+
+The new regressions were first run red:
+
+```text
+npm test -- test/wrangler-provider.test.js
+Result: 2 new failures and 31 existing tests passed. The default token child
+and direct runner remained unsettled because cancellation was not forwarded.
+```
+
+After the minimal implementation:
+
+```text
+npm test -- test/cloudflare-api.test.js test/wrangler-provider.test.js
+Result: 2 files passed, 41 tests passed.
+
+npm test
+Result: 26 files passed, 312 tests passed.
+
+npm run typecheck
+Result: exit 0.
+
+node --check provisioning/wrangler-provider.js
+Result: exit 0.
+
+git diff --check
+Result: exit 0 with no whitespace errors.
+```
+
+No live Wrangler, Cloudflare, or other provider call was made. The remaining
+concern is that live Wrangler profile/keychain behavior remains unexercised;
+the cancellation contract is covered through the deterministic process-runner
+seam and the default token-provider path.

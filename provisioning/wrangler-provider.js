@@ -189,8 +189,14 @@ function assertAuthProfileBinding(output, profile, authDirectory) {
 export function createProcessRunner({ binary = 'wrangler', cwd = process.cwd(), env = process.env, spawn = nodeSpawn } = {}) {
   const safeEnv = safeEnvironment(env);
 
-  return (args, { input, capture = true } = {}) => new Promise((resolve, reject) => {
-    const child = spawn(binary, args, { cwd, env: safeEnv, shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+  return (args, { input, capture = true, signal } = {}) => new Promise((resolve, reject) => {
+    const child = spawn(binary, args, {
+      cwd,
+      env: safeEnv,
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      ...(signal === undefined ? {} : { signal }),
+    });
     let stdout = '';
     let stderr = '';
     let truncated = false;
@@ -233,10 +239,15 @@ export function createWranglerProvider({
   if (typeof runner !== 'function') throw new Error('provider runner is required');
   if (expectedAccountId !== undefined && !/^[0-9a-f]{32}$/i.test(expectedAccountId)) throw new Error('expectedAccountId must be a 32-character provider account ID');
 
-  async function invoke(operation, args, { input, capture = true, configPath = defaultConfigPath, useProfile = true, cwd, secret = false } = {}) {
+  async function invoke(operation, args, { input, capture = true, configPath = defaultConfigPath, useProfile = true, cwd, secret = false, signal } = {}) {
     let result;
     try {
-      result = await runner(appendGlobals(args, { profile: useProfile ? profile : undefined, configPath, cwd }), { input, capture, secret: secret || typeof input === 'string' });
+      result = await runner(appendGlobals(args, { profile: useProfile ? profile : undefined, configPath, cwd }), {
+        input,
+        capture,
+        secret: secret || typeof input === 'string',
+        ...(signal === undefined ? {} : { signal }),
+      });
     } catch {
       throw new ProviderCommandError(operation);
     }
@@ -264,11 +275,12 @@ export function createWranglerProvider({
     };
   }
 
-  async function readWranglerToken() {
+  async function readWranglerToken({ signal } = {}) {
     const output = await invoke('auth token', ['auth', 'token', '--json'], {
       useProfile: true,
       cwd: authDirectory,
       secret: true,
+      signal,
     });
     const credentials = parseJson(output, 'auth token');
     if (!['oauth', 'api_token'].includes(credentials?.type) || typeof credentials.token !== 'string' || credentials.token.length === 0) {

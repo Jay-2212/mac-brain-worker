@@ -45,6 +45,13 @@ const WORKER_ID = 'b'.repeat(32);
 const OTHER_WORKER_ID = 'c'.repeat(32);
 const D1_ID = '12345678-1234-4234-8234-123456789abc';
 
+async function observePromise(promise, timeoutMs = 100) {
+  return Promise.race([
+    promise.then((value) => ({ settled: true, value }), (error) => ({ settled: true, error })),
+    new Promise((resolve) => setTimeout(() => resolve({ settled: false }), timeoutMs)),
+  ]);
+}
+
 function cloudflareResponse(result, status = 200) {
   return {
     ok: status >= 200 && status < 300,
@@ -353,6 +360,93 @@ describe('Wrangler provider adapter', () => {
     expect(tokenCall.args).toEqual(expect.arrayContaining(['auth', 'token', '--json', '--profile', 'meridian']));
     expect(tokenCall.args).not.toContain(credential);
     expect(apiHeaders).toEqual([`Bearer ${credential}`, `Bearer ${credential}`]);
+  });
+
+  it('cancels the default Wrangler token runner when the API deadline fires', async () => {
+    let tokenChild;
+    let resolveTokenSettled;
+    const tokenSettled = new Promise((resolve) => {
+      resolveTokenSettled = resolve;
+    });
+    const spawn = (_binary, args, options) => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stdin = { end() {} };
+      child.killed = false;
+      child.kill = () => {
+        if (child.killed) return false;
+        child.killed = true;
+        queueMicrotask(() => {
+          child.emit('error', Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' }));
+          child.emit('close', null);
+          if (child === tokenChild) resolveTokenSettled();
+        });
+        return true;
+      };
+      if (args[0] === 'auth' && args[1] === 'token') {
+        tokenChild = child;
+        options.signal?.addEventListener('abort', () => child.kill(), { once: true });
+      } else {
+        queueMicrotask(() => {
+          if (args[0] === 'auth' && args[1] === 'list') {
+            child.stdout.emit('data', '│ Profile │ Bound Directories │\n│ meridian │ /Users/jay/Documents/meridian │');
+          } else if (args[0] === 'whoami') {
+            child.stdout.emit('data', JSON.stringify({ loggedIn: true, accounts: [{ id: ACCOUNT_ID, name: 'test' }] }));
+          }
+          child.emit('close', 0);
+        });
+      }
+      return child;
+    };
+    const provider = createWranglerProvider({
+      runner: createProcessRunner({ spawn }),
+      profile: 'meridian',
+      authDirectory: '/Users/jay/Documents/meridian',
+      expectedAccountId: ACCOUNT_ID,
+      fetchTimeoutMs: 5,
+      fetchImpl: async () => {
+        throw new Error('fetch should not run before token acquisition');
+      },
+    });
+
+    await expect(provider.inspectWorkerByProviderId({ name: 'meridian-core-tx-001', providerId: WORKER_ID }))
+      .rejects.toMatchObject({ code: 'provider_timeout' });
+    expect(tokenChild).toBeDefined();
+    expect((await observePromise(tokenSettled)).settled).toBe(true);
+    expect(tokenChild.killed).toBe(true);
+  });
+
+  it('terminates and settles a process runner child when its AbortSignal aborts', async () => {
+    let child;
+    const controller = new AbortController();
+    const runner = createProcessRunner({
+      spawn: (_binary, _args, options) => {
+        child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.stdin = { end() {} };
+        child.killed = false;
+        child.kill = () => {
+          child.killed = true;
+          queueMicrotask(() => {
+            child.emit('error', Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' }));
+            child.emit('close', null);
+          });
+          return true;
+        };
+        options.signal?.addEventListener('abort', () => child.kill(), { once: true });
+        return child;
+      },
+    });
+
+    const pending = runner(['auth', 'token', '--json'], { signal: controller.signal });
+    controller.abort();
+    const result = await observePromise(pending);
+
+    expect(result.settled).toBe(true);
+    expect(result.error).toMatchObject({ name: 'AbortError', code: 'ABORT_ERR' });
+    expect(child.killed).toBe(true);
   });
 
   it('does not use an injected API client to bypass account binding', async () => {
