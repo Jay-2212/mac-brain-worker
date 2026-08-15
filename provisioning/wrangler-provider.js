@@ -94,6 +94,10 @@ function safeProviderId(value) {
   return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
 }
 
+function safeWorkerProviderId(value) {
+  return typeof value === 'string' && /^[0-9a-f]{32}$/i.test(value);
+}
+
 function providerApiError(operation, error) {
   if (!(error instanceof CloudflareApiError)) return error;
   const wrapped = new ProviderCommandError(operation, error.status, { notFound: error.notFound });
@@ -115,10 +119,16 @@ function providerIdentityError(operation) {
   return new ProviderCommandError(operation, 0);
 }
 
-function normalizeWorkerResponse(value, expectedName, operation) {
+function normalizeWorkerResponse(value, expectedName, expectedProviderId, operation) {
   const providerId = value?.id;
   const name = value?.name;
-  if (!safeProviderId(providerId) || typeof name !== 'string' || name.length === 0 || (expectedName !== undefined && name !== expectedName)) {
+  if (
+    !safeWorkerProviderId(providerId) ||
+    typeof name !== 'string' ||
+    name.length === 0 ||
+    (expectedName !== undefined && name !== expectedName) ||
+    (expectedProviderId !== undefined && providerId !== expectedProviderId)
+  ) {
     throw providerIdentityError(operation);
   }
   return { kind: 'worker', name, providerId };
@@ -219,8 +229,6 @@ export function createWranglerProvider({
   tokenSupplier,
   fetchImpl,
   fetchTimeoutMs,
-  cloudflareApi,
-  apiClient,
 } = {}) {
   if (typeof runner !== 'function') throw new Error('provider runner is required');
   if (expectedAccountId !== undefined && !/^[0-9a-f]{32}$/i.test(expectedAccountId)) throw new Error('expectedAccountId must be a 32-character provider account ID');
@@ -269,7 +277,7 @@ export function createWranglerProvider({
     return credentials.token;
   }
 
-  let api = cloudflareApi || apiClient || null;
+  let api = null;
   async function getCloudflareApi() {
     if (api) return api;
     const identity = await identify();
@@ -283,10 +291,10 @@ export function createWranglerProvider({
   }
 
   async function inspectWorkerByProviderId({ name, providerId } = {}) {
-    if (!safeProviderId(providerId)) throw providerIdentityError('worker inspect identity');
+    if (!safeWorkerProviderId(providerId)) throw providerIdentityError('worker inspect identity');
     const result = await exactApiRead('worker inspect', () => getCloudflareApi().then((client) => client.inspectWorker({ providerId })));
     if (result === null) return null;
-    return normalizeWorkerResponse(result, name, 'worker inspect identity');
+    return normalizeWorkerResponse(result, name, providerId, 'worker inspect identity');
   }
 
   async function inspectD1ByProviderId({ providerId } = {}) {
@@ -311,7 +319,7 @@ export function createWranglerProvider({
     } catch (error) {
       throw providerApiError('worker create', error);
     }
-    const created = normalizeWorkerResponse(result, workerName, 'worker create response identity');
+    const created = normalizeWorkerResponse(result, workerName, undefined, 'worker create response identity');
     const observed = await inspectWorkerByProviderId({ name: workerName, providerId: created.providerId });
     if (!observed || observed.name !== created.name || observed.providerId !== created.providerId) {
       throw providerIdentityError('worker create verification');

@@ -42,6 +42,7 @@ const MANIFEST = {
 
 const ACCOUNT_ID = 'a'.repeat(32);
 const WORKER_ID = 'b'.repeat(32);
+const OTHER_WORKER_ID = 'c'.repeat(32);
 const D1_ID = '12345678-1234-4234-8234-123456789abc';
 
 function cloudflareResponse(result, status = 200) {
@@ -193,6 +194,82 @@ describe('Wrangler provider adapter', () => {
     expect(apiCalls).toHaveLength(1);
   });
 
+  it('rejects a Worker create response whose provider ID is the Worker name', async () => {
+    const { runner } = makeRunner();
+    const apiCalls = [];
+    const provider = createWranglerProvider({
+      runner,
+      profile: 'meridian',
+      authDirectory: '/Users/jay/Documents/meridian',
+      expectedAccountId: ACCOUNT_ID,
+      tokenProvider: async () => randomUUID(),
+      fetchImpl: async (url, init) => {
+        apiCalls.push({ url: String(url), init });
+        return cloudflareResponse({ id: 'meridian-core-tx-001', name: 'meridian-core-tx-001' });
+      },
+    });
+
+    await expect(provider.reserveWorker({ workerName: 'meridian-core-tx-001' })).rejects.toMatchObject({ name: 'ProviderCommandError' });
+    expect(apiCalls).toHaveLength(1);
+  });
+
+  it('rejects a name-shaped Worker provider ID before an exact read', async () => {
+    const { runner } = makeRunner();
+    const apiCalls = [];
+    const provider = createWranglerProvider({
+      runner,
+      profile: 'meridian',
+      authDirectory: '/Users/jay/Documents/meridian',
+      expectedAccountId: ACCOUNT_ID,
+      tokenProvider: async () => randomUUID(),
+      fetchImpl: async (url, init) => {
+        apiCalls.push({ url: String(url), init });
+        return cloudflareResponse({ id: 'meridian-core-tx-001', name: 'meridian-core-tx-001' });
+      },
+    });
+
+    await expect(provider.inspectWorkerByProviderId({ name: 'meridian-core-tx-001', providerId: 'meridian-core-tx-001' })).rejects.toMatchObject({ name: 'ProviderCommandError' });
+    expect(apiCalls).toHaveLength(0);
+  });
+
+  it('rejects a Worker exact read when the durable response ID differs from the requested ID', async () => {
+    const { runner } = makeRunner();
+    const apiCalls = [];
+    const provider = createWranglerProvider({
+      runner,
+      profile: 'meridian',
+      authDirectory: '/Users/jay/Documents/meridian',
+      expectedAccountId: ACCOUNT_ID,
+      tokenProvider: async () => randomUUID(),
+      fetchImpl: async (url, init) => {
+        apiCalls.push({ url: String(url), init });
+        return cloudflareResponse({ id: OTHER_WORKER_ID, name: 'meridian-core-tx-001' });
+      },
+    });
+
+    await expect(provider.inspectWorkerByProviderId({ name: 'meridian-core-tx-001', providerId: WORKER_ID })).rejects.toMatchObject({ name: 'ProviderCommandError' });
+    expect(apiCalls.map(({ init }) => init.method)).toEqual(['GET']);
+  });
+
+  it('does not delete a Worker when the exact read returns a different durable ID', async () => {
+    const { runner } = makeRunner();
+    const apiCalls = [];
+    const provider = createWranglerProvider({
+      runner,
+      profile: 'meridian',
+      authDirectory: '/Users/jay/Documents/meridian',
+      expectedAccountId: ACCOUNT_ID,
+      tokenProvider: async () => randomUUID(),
+      fetchImpl: async (url, init) => {
+        apiCalls.push({ url: String(url), init });
+        return cloudflareResponse({ id: OTHER_WORKER_ID, name: 'meridian-core-tx-001' });
+      },
+    });
+
+    await expect(provider.deleteWorkerByProviderId({ name: 'meridian-core-tx-001', providerId: WORKER_ID })).rejects.toMatchObject({ name: 'ProviderCommandError' });
+    expect(apiCalls.map(({ init }) => init.method)).toEqual(['GET']);
+  });
+
   it('re-reads exact identities before deleting Worker, D1, and Vectorize resources', async () => {
     const { runner } = makeRunner();
     const apiCalls = [];
@@ -276,6 +353,36 @@ describe('Wrangler provider adapter', () => {
     expect(tokenCall.args).toEqual(expect.arrayContaining(['auth', 'token', '--json', '--profile', 'meridian']));
     expect(tokenCall.args).not.toContain(credential);
     expect(apiHeaders).toEqual([`Bearer ${credential}`, `Bearer ${credential}`]);
+  });
+
+  it('does not use an injected API client to bypass account binding', async () => {
+    const { runner } = makeRunner();
+    const apiCalls = [];
+    const injectedApi = {
+      async inspectWorker() {
+        throw new Error('injected client used');
+      },
+    };
+    const provider = createWranglerProvider({
+      runner,
+      profile: 'meridian',
+      authDirectory: '/Users/jay/Documents/meridian',
+      expectedAccountId: ACCOUNT_ID,
+      tokenProvider: async () => randomUUID(),
+      fetchImpl: async (url, init) => {
+        apiCalls.push({ url: String(url), init });
+        return cloudflareResponse({ id: WORKER_ID, name: 'meridian-core-tx-001' });
+      },
+      cloudflareApi: injectedApi,
+      apiClient: injectedApi,
+    });
+
+    await expect(provider.inspectWorkerByProviderId({ name: 'meridian-core-tx-001', providerId: WORKER_ID })).resolves.toEqual({
+      kind: 'worker',
+      name: 'meridian-core-tx-001',
+      providerId: WORKER_ID,
+    });
+    expect(apiCalls.map(({ init }) => init.method)).toEqual(['GET']);
   });
 
   it('uses the bound auth directory for whoami because whoami does not accept --profile', async () => {

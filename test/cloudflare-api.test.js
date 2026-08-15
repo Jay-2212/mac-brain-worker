@@ -18,6 +18,13 @@ function apiResponse(result, status = 200) {
   };
 }
 
+async function settleWithin(promise, timeoutMs) {
+  return Promise.race([
+    promise.catch((error) => error),
+    new Promise((resolve) => setTimeout(() => resolve(new Error('test_harness_timeout')), timeoutMs)),
+  ]);
+}
+
 describe('Cloudflare API transport', () => {
   it('uses the fixed Cloudflare origin and binds requests to the configured account', async () => {
     const calls = [];
@@ -77,6 +84,68 @@ describe('Cloudflare API transport', () => {
     expect(aborted).toBe(true);
     expect(error).toMatchObject({ code: 'provider_timeout', retryable: true });
     expect(error.message).not.toMatch(/request body/);
+  });
+
+  it('accepts a documented successful DELETE envelope without result but rejects error envelopes', async () => {
+    const responseDetail = ['delete', 'response', 'private'].join('-');
+    const responses = [
+      { ok: true, status: 200, async json() { return { errors: [], messages: [], success: true }; } },
+      { ok: true, status: 200, async json() { return { errors: [{ code: 1000, message: responseDetail }], messages: [], success: true }; } },
+    ];
+    const client = createCloudflareApiClient({
+      accountId: ACCOUNT_ID,
+      tokenProvider: async () => randomUUID(),
+      fetchImpl: async () => responses.shift(),
+    });
+
+    await expect(client.deleteWorker({ providerId: WORKER_ID })).resolves.toBeUndefined();
+    const error = await client.deleteWorker({ providerId: WORKER_ID }).catch((caught) => caught);
+    expect(error).toMatchObject({ code: 'provider_response_invalid' });
+    expect(error.message).not.toContain(responseDetail);
+  });
+
+  it('keeps the request deadline through stalled response JSON parsing', async () => {
+    const bodyDetail = ['stalled', 'response', 'private'].join('-');
+    const client = createCloudflareApiClient({
+      accountId: ACCOUNT_ID,
+      tokenProvider: async () => randomUUID(),
+      fetchTimeoutMs: 5,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: () => new Promise(() => bodyDetail),
+      }),
+    });
+
+    const error = await settleWithin(client.inspectD1({ providerId: D1_ID }), 100);
+    expect(error).toMatchObject({ code: 'provider_timeout', retryable: true });
+    expect(error.message).not.toContain(bodyDetail);
+  });
+
+  it('bounds token acquisition with the same deadline and abort signal', async () => {
+    const tokenDetail = randomUUID();
+    let aborted = false;
+    let fetchCalls = 0;
+    const client = createCloudflareApiClient({
+      accountId: ACCOUNT_ID,
+      fetchTimeoutMs: 5,
+      tokenProvider: (options = {}) => new Promise((_resolve, reject) => {
+        options.signal?.addEventListener('abort', () => {
+          aborted = true;
+          reject(new Error(tokenDetail));
+        }, { once: true });
+      }),
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return apiResponse({ uuid: D1_ID, name: 'meridian-db-tx-001' });
+      },
+    });
+
+    const error = await settleWithin(client.inspectD1({ providerId: D1_ID }), 100);
+    expect(error).toMatchObject({ code: 'provider_timeout', retryable: true });
+    expect(aborted).toBe(true);
+    expect(fetchCalls).toBe(0);
+    expect(error.message).not.toContain(tokenDetail);
   });
 
   it('redacts status bodies and validates successful JSON envelopes', async () => {
