@@ -5,6 +5,7 @@ import {
   createBeginRequest,
   createCancelRequest,
   createCommitRequest,
+  createControlRequest,
   createIngestRequest,
   createProgressEvent,
   validateProgressEvent,
@@ -94,5 +95,17 @@ describe('Meridian indexer protocol', () => {
     expect(() => validateProgressEvent({ protocol_version: '1.0.0', type: 'run_finished', status: 'completed', counts: { discovered: 1, unchanged: 0, committed: 0, skipped: 0, failed: 0, cancelled: 0, reconciliation_required: 2 } })).toThrow(/count/i);
     expect(() => validateProgressEvent({ protocol_version: '1.0.0', type: 'run_started' , nested: { raw: 'content' } })).toThrow(/unknown/i);
     expect(() => createProgressEvent({ type: 'chunk_uploaded', sourceId: 'scope-001', relativePath: 'notes.md', generation: 'g-001', uploadedChunks: 2, totalChunks: 1 })).toThrow(/chunk/i);
+  });
+
+  it('validates nested control sources, aliases, and bounded limits', () => {
+    expect(() => createControlRequest({ control_version: '1.0.0', action: 'index', sources: [{ sourceId: 'scope-001', rootPath: '/selected', paths: ['notes'], extra: true }] })).toThrow(/unknown/i);
+    expect(() => createControlRequest({ control_version: '1.0.0', action: 'index', sources: [{ sourceId: 'scope-001', source_id: 'scope-002', rootPath: '/selected', paths: ['notes'] }] })).toThrow(/conflict/i);
+    expect(() => createControlRequest({ control_version: '1.0.0', action: 'delete-source', scopeId: 'scope-a', sourceId: 'scope-b' })).toThrow(/conflict/i);
+    expect(() => createControlRequest({ control_version: '1.0.0', action: 'preview', maxBytes: 50 * 1024 * 1024 + 1 })).toThrow(/max bytes/i);
+  });
+
+  it('marks control validation failures with the invalid-request exit code', () => {
+    expect(() => createControlRequest(null)).toThrow(expect.objectContaining({ exitCode: 64 }));
+    expect(() => createControlRequest({ control_version: '/private/token', action: 'unknown' })).toThrow(expect.objectContaining({ exitCode: 64 }));
   });
 });

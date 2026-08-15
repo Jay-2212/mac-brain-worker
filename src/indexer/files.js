@@ -30,6 +30,7 @@ function createScanMetadata() {
   return {
     complete: true,
     uncertain: false,
+    truncated: false,
     reasons: [],
     observedPaths: [],
   };
@@ -48,8 +49,9 @@ function markUncertain(scan, reason) {
 function attachScanMetadata(output, scan) {
   output.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
   const metadata = Object.freeze({
-    complete: scan.complete === true,
+    complete: scan.complete === true && scan.truncated !== true,
     uncertain: scan.uncertain === true,
+    truncated: scan.truncated === true,
     reasons: Object.freeze([...scan.reasons].sort()),
     observedPaths: Object.freeze([...scan.observedPaths].sort()),
   });
@@ -77,7 +79,11 @@ function validateSelection(selection) {
   }
 }
 
-async function walk(rootPath, currentPath, fsImpl, output, scan) {
+async function walk(rootPath, currentPath, fsImpl, output, scan, maxEntries) {
+  if (output.length >= maxEntries) {
+    scan.truncated = true;
+    return;
+  }
   let entries;
   try {
     entries = await fsImpl.readdir(currentPath, { withFileTypes: true });
@@ -97,13 +103,17 @@ async function walk(rootPath, currentPath, fsImpl, output, scan) {
     return;
   }
   for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+    if (output.length >= maxEntries) {
+      scan.truncated = true;
+      break;
+    }
     const child = resolve(currentPath, entry.name);
     const childRelativePath = relativeInside(rootPath, child);
     if (entry.isSymbolicLink()) {
       output.push(skip(childRelativePath, 'symlink_unsupported'));
       observe(scan, childRelativePath);
     } else if (entry.isDirectory()) {
-      await walk(rootPath, child, fsImpl, output, scan);
+      await walk(rootPath, child, fsImpl, output, scan, maxEntries);
     } else if (entry.isFile()) {
       output.push({ kind: 'file', absolutePath: child, relativePath: childRelativePath });
       observe(scan, childRelativePath);
@@ -114,13 +124,18 @@ async function walk(rootPath, currentPath, fsImpl, output, scan) {
   }
 }
 
-export async function discoverFiles({ rootPath, paths, fsImpl = DEFAULT_FS } = {}) {
+export async function discoverFiles({ rootPath, paths, fsImpl = DEFAULT_FS, maxEntries = Number.MAX_SAFE_INTEGER } = {}) {
   if (typeof rootPath !== 'string' || !isAbsolute(rootPath)) throw new IndexerFileError('root_path_required');
   if (!Array.isArray(paths) || paths.length === 0) throw new IndexerFileError('explicit_selection_required');
+  if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) throw new IndexerFileError('max_entries_invalid');
   const root = resolve(rootPath);
   const output = [];
   const scan = createScanMetadata();
   for (const selection of paths) {
+    if (output.length >= maxEntries) {
+      scan.truncated = true;
+      break;
+    }
     const relativeSelection = validateSelection(selection);
     const candidate = resolve(root, relativeSelection);
     const candidateRelativePath = relativeInside(root, candidate);
@@ -145,7 +160,7 @@ export async function discoverFiles({ rootPath, paths, fsImpl = DEFAULT_FS } = {
       output.push(skip(candidateRelativePath, 'symlink_unsupported'));
       observe(scan, candidateRelativePath);
     } else if (info.isDirectory()) {
-      await walk(root, candidate, fsImpl, output, scan);
+      await walk(root, candidate, fsImpl, output, scan, maxEntries);
     } else if (info.isFile()) {
       output.push({ kind: 'file', absolutePath: candidate, relativePath: candidateRelativePath });
       observe(scan, candidateRelativePath);

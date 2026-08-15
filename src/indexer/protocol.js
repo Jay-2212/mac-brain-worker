@@ -71,17 +71,26 @@ const CONTROL_FIELDS = new Set([
   'scopeId', 'sourceId', 'confirmation', 'allowInsecureLocalhost',
   'rebuildToken', 'maxBytes', 'chunkSize', 'batchSize',
 ]);
+const CONTROL_SOURCE_FIELDS = new Set(['sourceId', 'source_id', 'rootPath', 'root_path', 'paths']);
+const MAX_CONTROL_BYTES = 50 * 1024 * 1024;
 
 function invalid(message) {
   throw new IndexerProtocolError(message);
 }
 
 function controlInvalid(message, code) {
-  throw new IndexerProtocolError(message, code);
+  const error = new IndexerProtocolError(message, code);
+  error.exitCode = CONTROL_EXIT_CODES.invalid;
+  throw error;
 }
 
 function objectInput(value, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) invalid(`${label} must be an object`);
+  return value;
+}
+
+function controlObjectInput(value, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) controlInvalid(`${label} must be an object`, 'control_request_invalid');
   return value;
 }
 
@@ -210,15 +219,42 @@ export function createCleanupRequest({ limit = 100 } = {}) {
 }
 
 export function createDeleteAllRequest(input = {}) {
-  const value = objectInput(input, 'delete-all request');
+  const value = controlObjectInput(input, 'delete-all request');
   if (value.confirmation !== CONTROL_PURGE_CONFIRMATION) {
     controlInvalid('explicit delete-all confirmation is required', 'confirmation_required');
   }
   return { confirmation: CONTROL_PURGE_CONFIRMATION };
 }
 
+function validateControlSources(sources) {
+  if (sources === undefined) return;
+  for (const source of sources) {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) controlInvalid('source is invalid', 'source_invalid');
+    const unknown = Object.keys(source).find((key) => !CONTROL_SOURCE_FIELDS.has(key));
+    if (unknown) controlInvalid('source contains an unknown field', 'unknown_field');
+    if (source.sourceId !== undefined && source.source_id !== undefined && source.sourceId !== source.source_id) controlInvalid('source ID aliases conflict', 'alias_conflict');
+    if (source.rootPath !== undefined && source.root_path !== undefined && source.rootPath !== source.root_path) controlInvalid('root path aliases conflict', 'alias_conflict');
+    const sourceId = source.sourceId ?? source.source_id;
+    try {
+      validateSourceId(sourceId);
+    } catch {
+      controlInvalid('source ID is invalid', 'source_id_invalid');
+    }
+    const rootPath = source.rootPath ?? source.root_path;
+    if (typeof rootPath !== 'string' || !rootPath.startsWith('/')) controlInvalid('root path is invalid', 'root_path_invalid');
+    if (!Array.isArray(source.paths) || source.paths.length === 0) controlInvalid('explicit selections are required', 'explicit_selection_required');
+    for (const path of source.paths) {
+      try {
+        validateRelativePath(path);
+      } catch {
+        controlInvalid('selection is invalid', 'selection_invalid');
+      }
+    }
+  }
+}
+
 export function createControlRequest(input, { allowLegacy = true } = {}) {
-  const value = objectInput(input, 'control request');
+  const value = controlObjectInput(input, 'control request');
   const unknown = Object.keys(value).find((key) => !CONTROL_FIELDS.has(key));
   if (unknown) controlInvalid('control request contains an unknown field', 'unknown_field');
 
@@ -242,11 +278,18 @@ export function createControlRequest(input, { allowLegacy = true } = {}) {
   if (value.baseUrl !== undefined && typeof value.baseUrl !== 'string') controlInvalid('base URL is invalid', 'base_url_invalid');
   if (value.statePath !== undefined && typeof value.statePath !== 'string') controlInvalid('state path is invalid', 'state_path_invalid');
   if (value.sources !== undefined && !Array.isArray(value.sources)) controlInvalid('sources are invalid', 'sources_invalid');
+  validateControlSources(value.sources);
   if (value.scopeId !== undefined && typeof value.scopeId !== 'string') controlInvalid('scope ID is invalid', 'scope_id_invalid');
   if (value.sourceId !== undefined && typeof value.sourceId !== 'string') controlInvalid('source ID is invalid', 'source_id_invalid');
+  if (value.maxBytes !== undefined && (!Number.isSafeInteger(value.maxBytes) || value.maxBytes < 1 || value.maxBytes > MAX_CONTROL_BYTES)) controlInvalid('max bytes is invalid', 'max_bytes_invalid');
+  if (value.chunkSize !== undefined && (!Number.isSafeInteger(value.chunkSize) || value.chunkSize < 1 || value.chunkSize > MAX_CHUNK_TEXT_LENGTH)) controlInvalid('chunk size is invalid', 'chunk_size_invalid');
+  if (value.batchSize !== undefined && (!Number.isSafeInteger(value.batchSize) || value.batchSize < 1 || value.batchSize > 200)) controlInvalid('batch size is invalid', 'batch_size_invalid');
   if (action === 'delete-all') createDeleteAllRequest(value);
   if (action === 'delete-source' && value.scopeId === undefined && value.sourceId === undefined) {
     controlInvalid('delete-source scope is required', 'scope_required');
+  }
+  if (action === 'delete-source' && value.scopeId !== undefined && value.sourceId !== undefined && value.scopeId !== value.sourceId) {
+    controlInvalid('delete-source scope aliases conflict', 'alias_conflict');
   }
   return {
     ...value,

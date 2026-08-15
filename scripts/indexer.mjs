@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isAbsolute, resolve } from 'node:path';
 import { createCoreClient } from '../src/indexer/client.js';
-import { discoverFiles, readIndexableFile } from '../src/indexer/files.js';
+import { DEFAULT_MAX_FILE_BYTES, discoverFiles, readIndexableFile } from '../src/indexer/files.js';
 import {
   CONTROL_EXIT_CODES,
   CONTROL_PROTOCOL_VERSION,
@@ -26,6 +26,8 @@ const MAX_PREVIEW_BYTES = 50 * 1024 * 1024;
 const PROBE_TEXT = 'Meridian semantic control probe.';
 const PROBE_QUERY = 'Meridian semantic control probe';
 const PROBE_RELATIVE_PATH = 'meridian-probe.txt';
+const PROBE_CLEANUP_SCOPE = 'probe-cleanup-v1';
+const PROBE_CLEANUP_PATH = 'meridian-probe-cleanup';
 const SAFE_SKIP_CODES = new Set([
   'unsupported', 'encrypted', 'oversized', 'permission_denied',
   'symlink_unsupported', 'invalid_utf8', 'unavailable', 'read_failed',
@@ -45,26 +47,31 @@ function errorCode(error, fallback = 'control_failed') {
   return typeof error?.code === 'string' && /^[a-z0-9_]+$/.test(error.code) ? error.code : fallback;
 }
 
+function invalidControlError(code) {
+  return new ControlError(code, code, CONTROL_EXIT_CODES.invalid);
+}
+
 function normalizeSources(value, { rebuild = false, rebuildToken } = {}) {
-  if (!Array.isArray(value) || value.length === 0) throw new ControlError('sources_required');
+  if (!Array.isArray(value) || value.length === 0) throw invalidControlError('sources_required');
   return value.map((source) => {
-    if (!source || typeof source !== 'object' || Array.isArray(source)) throw new ControlError('source_invalid');
+    if (!source || typeof source !== 'object' || Array.isArray(source)) throw invalidControlError('source_invalid');
     const sourceId = source.sourceId ?? source.source_id;
     try {
       validateSourceId(sourceId);
     } catch {
-      throw new ControlError('source_id_invalid');
+      throw invalidControlError('source_id_invalid');
     }
-    if (typeof source.rootPath !== 'string' || !isAbsolute(source.rootPath)) throw new ControlError('root_path_required');
-    if (!Array.isArray(source.paths) || source.paths.length === 0) throw new ControlError('explicit_selection_required');
+    const rootPath = source.rootPath ?? source.root_path;
+    if (typeof rootPath !== 'string' || !isAbsolute(rootPath)) throw invalidControlError('root_path_required');
+    if (!Array.isArray(source.paths) || source.paths.length === 0) throw invalidControlError('explicit_selection_required');
     const paths = source.paths.map((path) => {
       try {
         return validateRelativePath(path);
       } catch {
-        throw new ControlError('selection_invalid');
+        throw invalidControlError('selection_invalid');
       }
     });
-    const normalized = { sourceId, rootPath: source.rootPath, paths: [...new Set(paths)] };
+    const normalized = { sourceId, rootPath, paths: [...new Set(paths)] };
     if (rebuild) {
       normalized.rebuild = true;
       normalized.rebuildToken = rebuildToken;
@@ -76,7 +83,7 @@ function normalizeSources(value, { rebuild = false, rebuildToken } = {}) {
 function stateStoreFor(request, dependencies) {
   if (dependencies.stateStore) return dependencies.stateStore;
   if (request.statePath !== undefined) {
-    if (!isAbsolute(request.statePath)) throw new ControlError('state_path_required');
+    if (!isAbsolute(request.statePath)) throw invalidControlError('state_path_required');
     return createFileStateStore(request.statePath);
   }
   return createMemoryStateStore();
@@ -118,7 +125,12 @@ async function preview(request, dependencies) {
     }
     let discovered;
     try {
-      discovered = await discover({ rootPath: source.rootPath, paths: source.paths, fsImpl: dependencies.fileSystem });
+      discovered = await discover({
+        rootPath: source.rootPath,
+        paths: source.paths,
+        fsImpl: dependencies.fileSystem,
+        maxEntries: MAX_PREVIEW_ENTRIES - processed,
+      });
     } catch {
       complete = false;
       uncertain = true;
@@ -130,6 +142,11 @@ async function preview(request, dependencies) {
       uncertain = true;
     }
     const entries = discovered?.files ?? discovered;
+    if (discovered?.scan?.truncated === true) {
+      counts.truncated = true;
+      complete = false;
+      uncertain = true;
+    }
     for (const entry of entries) {
       if (processed >= MAX_PREVIEW_ENTRIES) {
         counts.truncated = true;
@@ -149,7 +166,16 @@ async function preview(request, dependencies) {
       }
       let file;
       try {
-        file = await read(entry, { maxBytes: request.maxBytes, fsImpl: dependencies.fileSystem, rootPath: source.rootPath });
+        const remainingBytes = MAX_PREVIEW_BYTES - counts.bytes;
+        if (remainingBytes <= 0) {
+          counts.truncated = true;
+          break;
+        }
+        file = await read(entry, {
+          maxBytes: Math.min(request.maxBytes ?? DEFAULT_MAX_FILE_BYTES, remainingBytes),
+          fsImpl: dependencies.fileSystem,
+          rootPath: source.rootPath,
+        });
       } catch {
         file = { kind: 'skip', skip: { code: 'read_failed' } };
       }
@@ -176,7 +202,7 @@ async function preview(request, dependencies) {
     status: uncertain ? 'uncertain' : 'ready',
     counts,
     skipped,
-    scan: { complete, uncertain },
+    scan: { complete, uncertain, truncated: counts.truncated },
     exit_code: uncertain ? CONTROL_EXIT_CODES.recoverable : CONTROL_EXIT_CODES.ok,
   };
 }
@@ -249,19 +275,91 @@ function probeSourceId(dependencies) {
   return validateSourceId(`probe-${suffix}`);
 }
 
+function probeCleanupRecord(sourceId, generation) {
+  return {
+    relative_path: PROBE_CLEANUP_PATH,
+    content_hash: `sha256:${createHash('sha256').update(PROBE_TEXT, 'utf8').digest('hex')}`,
+    generation,
+    status: 'active',
+    scope_id: PROBE_CLEANUP_SCOPE,
+    scope_identity: PROBE_CLEANUP_SCOPE,
+    root_identity: PROBE_CLEANUP_SCOPE,
+    sourceId,
+  };
+}
+
+async function persistProbeCleanup(stateStore, sourceId, generation) {
+  try {
+    const state = await stateStore.read();
+    const next = structuredClone(state);
+    next.sources[sourceId] = probeCleanupRecord(sourceId, generation);
+    delete next.sources[sourceId].sourceId;
+    await stateStore.write(next);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function retryPendingProbeCleanup(client, stateStore, signal) {
+  let state;
+  try {
+    state = await stateStore.read();
+  } catch {
+    return { ok: false, code: 'state_unavailable' };
+  }
+  const pending = Object.entries(state?.sources ?? {}).filter(([, record]) => (
+    record?.status === 'active'
+    && record.scope_id === PROBE_CLEANUP_SCOPE
+    && record.scope_identity === PROBE_CLEANUP_SCOPE
+    && record.relative_path === PROBE_CLEANUP_PATH
+  ));
+  for (const [sourceId] of pending) {
+    if (signal?.aborted) return { ok: false, code: 'cancelled', sourceId };
+    try {
+      const response = await client.deleteSource(signal ? { sourceId, signal } : { sourceId });
+      if (!acknowledged(response)) return { ok: false, code: 'cleanup_required', sourceId };
+    } catch {
+      return { ok: false, code: 'cleanup_required', sourceId };
+    }
+    const next = structuredClone(state);
+    delete next.sources[sourceId];
+    try {
+      await stateStore.write(next);
+    } catch {
+      return { ok: false, code: 'state_persist_failed', sourceId };
+    }
+    state = next;
+  }
+  return { ok: true };
+}
+
 async function probe(request, dependencies) {
   const client = clientFor(request, dependencies);
+  const stateStore = stateStoreFor(request, dependencies);
+  const pending = await retryPendingProbeCleanup(client, stateStore, dependencies.signal);
+  if (!pending.ok) {
+    return {
+      control_version: CONTROL_PROTOCOL_VERSION,
+      action: 'probe',
+      status: 'cleanup_required',
+      code: 'cleanup_required',
+      ...(pending.sourceId ? { cleanup_source_id: pending.sourceId } : {}),
+      readiness: { version: 'not_run', diagnostics: 'not_run', ingest: 'not_run', search: 'not_run', cleanup: 'required' },
+      exit_code: CONTROL_EXIT_CODES.recoverable,
+    };
+  }
   const sourceId = probeSourceId(dependencies);
-  const generation = `g-probe-${sourceId.slice(-32)}`;
+  const generation = `g-${createHash('sha256').update(`probe\u0000${sourceId}`, 'utf8').digest('hex')}`;
   const contentHash = `sha256:${createHash('sha256').update(PROBE_TEXT, 'utf8').digest('hex')}`;
   const readiness = { version: 'not_run', diagnostics: 'not_run', ingest: 'not_run', search: 'not_run', cleanup: 'not_run' };
   let primaryCode;
   let cleanupCode;
   try {
-    const version = await bodyOf(await client.version());
-    if (!version || typeof version !== 'object' || (version.api_version !== undefined && version.api_version !== '1.0.0')) throw new ControlError('version_mismatch');
+    const version = await bodyOf(await client.version(dependencies.signal));
+    if (!version || typeof version !== 'object' || version.api_version !== '1.0.0') throw new ControlError('version_mismatch');
     readiness.version = 'ok';
-    const diagnostics = await bodyOf(await client.diagnostics());
+    const diagnostics = await bodyOf(await client.diagnostics(dependencies.signal));
     const components = diagnostics?.components;
     const diagnosticsOk = diagnostics?.ok === true
       || (components && ['d1', 'migrations', 'vectorize', 'ai'].every((key) => components[key]?.ok === true));
@@ -271,7 +369,7 @@ async function probe(request, dependencies) {
     await client.ingest({ sourceId, generation, chunks: [{ ordinal: 0, text: PROBE_TEXT }] });
     await client.commit({ sourceId, generation });
     readiness.ingest = 'ok';
-    const search = await bodyOf(await client.search({ query: PROBE_QUERY, topK: 5 }));
+    const search = await bodyOf(await client.search({ query: PROBE_QUERY, topK: 5, signal: dependencies.signal }));
     const results = Array.isArray(search?.results) ? search.results : [];
     if (!results.some((result) => result?.sourceId === sourceId || result?.source_id === sourceId)) throw new ControlError('search_mismatch');
     readiness.search = 'ok';
@@ -280,7 +378,7 @@ async function probe(request, dependencies) {
   }
   try {
     if (typeof client.deleteSource !== 'function') throw new ControlError('remote_failed');
-    const cleanup = await client.deleteSource({ sourceId });
+    const cleanup = await client.deleteSource(dependencies.signal ? { sourceId, signal: dependencies.signal } : { sourceId });
     if (!acknowledged(cleanup)) throw new ControlError('remote_failed');
     readiness.cleanup = 'ok';
   } catch {
@@ -288,7 +386,8 @@ async function probe(request, dependencies) {
     readiness.cleanup = 'required';
   }
   if (cleanupCode) {
-    return { control_version: CONTROL_PROTOCOL_VERSION, action: 'probe', status: 'cleanup_required', code: 'cleanup_required', ...(primaryCode ? { primary_code: primaryCode } : {}), readiness, exit_code: CONTROL_EXIT_CODES.recoverable };
+    await persistProbeCleanup(stateStore, sourceId, generation);
+    return { control_version: CONTROL_PROTOCOL_VERSION, action: 'probe', status: 'cleanup_required', code: 'cleanup_required', cleanup_source_id: sourceId, ...(primaryCode ? { primary_code: primaryCode } : {}), readiness, exit_code: CONTROL_EXIT_CODES.recoverable };
   }
   if (primaryCode) return { control_version: CONTROL_PROTOCOL_VERSION, action: 'probe', status: 'failed', code: primaryCode, readiness, exit_code: CONTROL_EXIT_CODES.failed };
   return { control_version: CONTROL_PROTOCOL_VERSION, action: 'probe', status: 'passed', readiness, exit_code: CONTROL_EXIT_CODES.ok };
@@ -299,7 +398,7 @@ function requestedScope(request) {
   try {
     return validateSourceId(scopeId);
   } catch {
-    throw new ControlError('scope_id_invalid');
+    throw invalidControlError('scope_id_invalid');
   }
 }
 
@@ -390,7 +489,7 @@ async function main() {
     writeLine(result);
     return result.exit_code;
   } catch (error) {
-    writeLine({ ...(typeof input?.control_version === 'string' ? { control_version: input.control_version } : {}), type: 'error', code: errorCode(error), exit_code: Number.isInteger(error?.exitCode) ? error.exitCode : CONTROL_EXIT_CODES.failed });
+    writeLine({ type: 'error', code: errorCode(error), exit_code: Number.isInteger(error?.exitCode) ? error.exitCode : CONTROL_EXIT_CODES.failed });
     return Number.isInteger(error?.exitCode) ? error.exitCode : CONTROL_EXIT_CODES.failed;
   } finally {
     process.removeListener('SIGINT', abort);

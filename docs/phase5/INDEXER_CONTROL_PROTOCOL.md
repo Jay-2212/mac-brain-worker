@@ -54,7 +54,7 @@ the existing `protocol_version: "1.0.0"` progress events.
   "status": "ready",
   "counts": { "discovered": 4, "supported": 3, "skipped": 1, "bytes": 1200, "truncated": false },
   "skipped": { "unsupported": 1 },
-  "scan": { "complete": true, "uncertain": false },
+  "scan": { "complete": true, "uncertain": false, "truncated": false },
   "exit_code": 0
 }
 ```

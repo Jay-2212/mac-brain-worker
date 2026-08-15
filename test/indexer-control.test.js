@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { describe, expect, it, vi } from 'vitest';
 import { dispatchControl } from '../scripts/indexer.mjs';
 import {
@@ -32,6 +33,16 @@ function stateStore(records = {}) {
 }
 
 describe('Meridian control protocol', () => {
+  it('redacts invalid request details at the executable boundary', () => {
+    const result = spawnSync(process.execPath, ['scripts/indexer.mjs'], {
+      input: JSON.stringify({ control_version: '/private/token', action: 'unknown' }),
+      encoding: 'utf8',
+    });
+    expect(result.status).toBe(64);
+    expect(result.stdout).not.toContain('/private/token');
+    expect(result.stdout).toMatch(/"type":"error"/);
+  });
+
   it('freezes the supported action set and rejects ambiguous or unknown requests', () => {
     expect(CONTROL_PROTOCOL_VERSION).toBe('1.0.0');
     expect(CONTROL_ACTIONS).toEqual(['preview', 'index', 'rebuild', 'probe', 'delete-source', 'delete-all']);
@@ -48,17 +59,19 @@ describe('Meridian control protocol', () => {
 
   it('previews explicit local selections without constructing a Core client', async () => {
     const createClient = vi.fn(() => { throw new Error('network must not be used'); });
+    let budget;
     const result = await dispatchControl({
       control_version: '1.0.0', action: 'preview', sources: [source()],
     }, {
       createClient,
-      discoverFiles: async () => Object.assign([
+      discoverFiles: async (input) => { budget = input; return Object.assign([
         { kind: 'file', absolutePath: `${ROOT}/notes/brief.md`, relativePath: 'notes/brief.md' },
         { kind: 'skip', relativePath: 'notes/archive.bin', skip: { code: 'unsupported' } },
-      ], { scan: { complete: true, uncertain: false } }),
-      readIndexableFile: async () => ({ kind: 'file', content: 'local-only text' }),
+      ], { scan: { complete: true, uncertain: false, truncated: true } }); },
+      readIndexableFile: async (input, options) => { expect(options.maxBytes).toBeLessThanOrEqual(50 * 1024 * 1024); return { kind: 'file', content: 'local-only text' }; },
     });
-    expect(result).toMatchObject({ action: 'preview', status: 'ready', counts: { discovered: 2, supported: 1, skipped: 1, bytes: 15 } });
+    expect(result).toMatchObject({ action: 'preview', status: 'uncertain', counts: { discovered: 2, supported: 1, skipped: 1, bytes: 15, truncated: true }, scan: { complete: false, uncertain: true, truncated: true }, exit_code: 2 });
+    expect(budget.maxEntries).toBe(1_000);
     expect(result).not.toHaveProperty('rootPath');
     expect(JSON.stringify(result)).not.toMatch(/selected\/root|local-only|vectors|token/i);
     expect(createClient).not.toHaveBeenCalled();
@@ -108,6 +121,43 @@ describe('Meridian control protocol', () => {
     };
     const result = await dispatchControl({ control_version: '1.0.0', action: 'probe' }, { client, probeId: 'cleanup-failure' });
     expect(result).toMatchObject({ status: 'cleanup_required', code: 'cleanup_required', exit_code: 2 });
+  });
+
+  it('rejects a malformed version body before probing', async () => {
+    const diagnostics = vi.fn();
+    const result = await dispatchControl({ control_version: '1.0.0', action: 'probe' }, {
+      client: {
+        version: async () => ({}),
+        diagnostics,
+        deleteSource: async () => ({ ok: true }),
+      },
+      probeId: 'bad-version',
+    });
+    expect(result).toMatchObject({ status: 'failed', code: 'version_mismatch' });
+    expect(diagnostics).not.toHaveBeenCalled();
+  });
+
+  it('persists failed probe cleanup and retries the opaque source before a new probe', async () => {
+    const store = createMemoryStateStore();
+    let cleanupAttempts = 0;
+    let activeSourceId;
+    const client = {
+      version: async () => ({ api_version: '1.0.0' }),
+      diagnostics: async () => ({ ok: true }),
+      begin: async ({ source_id: sourceId }) => { activeSourceId = sourceId; }, ingest: async () => {}, commit: async () => {},
+      search: async () => ({ results: [{ sourceId: activeSourceId }] }),
+      deleteSource: async () => {
+        cleanupAttempts += 1;
+        return cleanupAttempts === 1 ? { ok: false } : { ok: true };
+      },
+    };
+    const first = await dispatchControl({ control_version: '1.0.0', action: 'probe', statePath: '/selected/state.json' }, { client, stateStore: store, probeId: 'persisted-cleanup' });
+    expect(first).toMatchObject({ status: 'cleanup_required', cleanup_source_id: 'probe-persisted-cleanup' });
+    expect((await store.read()).sources['probe-persisted-cleanup']).toBeDefined();
+    const second = await dispatchControl({ control_version: '1.0.0', action: 'probe', statePath: '/selected/state.json' }, { client, stateStore: store, probeId: 'persisted-cleanup-2' });
+    expect(second.status).toBe('passed');
+    expect(cleanupAttempts).toBe(3);
+    expect((await store.read()).sources['probe-persisted-cleanup']).toBeUndefined();
   });
 
   it('deletes only one configured scope and persists acknowledged removals', async () => {

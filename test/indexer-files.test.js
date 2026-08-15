@@ -80,6 +80,19 @@ describe('Meridian indexer local file layer', () => {
     expect(JSON.stringify(files.scan)).not.toContain(root);
   });
 
+  it('stops discovery at the requested entry budget and marks the scan truncated', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    await mkdir(join(root, 'notes'), { recursive: true });
+    await writeFile(join(root, 'notes/a.md'), 'a');
+    await writeFile(join(root, 'notes/b.md'), 'b');
+
+    const files = await discoverFiles({ rootPath: root, paths: ['notes'], maxEntries: 1 });
+
+    expect(files).toHaveLength(1);
+    expect(files.scan).toMatchObject({ complete: false, uncertain: false, truncated: true });
+  });
+
   it('marks a disappeared explicit selection uncertain without throwing', async () => {
     const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
     roots.push(root);
