@@ -91,3 +91,63 @@ exit 0
 
 All tests use local fakes, temporary files, or deterministic provider seams;
 no live provider state was read or mutated.
+
+## Fix round 1
+
+The adversarial review findings are addressed on commit
+`35bcc89097f09ec2dc1cf31f00f84b30da5a81d0`.
+
+### Fixes
+
+1. `isAmbiguousCreateError` now treats `provider_unavailable` and every
+   provider error with `retryable: true`—including retryable
+   `provider_http_error`—as unresolved create intent. Worker, D1, and
+   Vectorize create/resume tests confirm that the ledger records
+   `blocked`/`ambiguous` and resume makes no second create call.
+2. Rollback now treats a fresh exact provider-ID inspection returning absence
+   as `already_absent` without consulting `provider.inventory`. Exact-present
+   identity mismatches and durable pre-existing-resource protection remain
+   blocking safeguards.
+3. `updateLedger` rejects changes to the transaction ID, account profile, or
+   account ID, preventing a signed ledger from being rebound to another
+   provider context.
+4. Ledger validation now requires every successful create mutation to have a
+   preceding durable create intent and to exactly match a transaction-owned,
+   provider-ID-bearing `ledger.created[kind]` record. Invalid signed state is
+   rejected before resume can issue a new create.
+
+### Files
+
+- `provisioning/provisioner.js`
+- `provisioning/ledger.js`
+- `test/provisioner.test.js`
+- `test/provisioning-ledger.test.js`
+
+Task 1 provider interfaces were preserved; `test/wrangler-provider.test.js`
+was not changed. No live Wrangler or Cloudflare call was made.
+
+### Verification
+
+```text
+npm test -- test/provisioner.test.js test/provisioning-ledger.test.js test/wrangler-provider.test.js
+3 files passed, 106 tests passed
+
+npm test
+26 files passed, 341 tests passed
+
+npm run typecheck
+exit 0
+
+node --check provisioning/ledger.js provisioning/provisioner.js
+exit 0
+
+git diff --check
+exit 0
+```
+
+### Concerns
+
+Live provider behavior and account-specific retry/absence responses remain
+unverified because this round intentionally used local fakes only. The
+classification relies on Task 1 preserving the provider error `retryable`
+flag; non-retryable provider HTTP errors remain ordinary provider failures.
