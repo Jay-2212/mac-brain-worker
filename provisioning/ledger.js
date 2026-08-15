@@ -33,7 +33,7 @@ const RESOURCE_KEYS = new Set(['kind', 'name', 'providerId', 'createdByTransacti
 const CANDIDATE_KEYS = new Set(['kind', 'candidateVersion', 'transactionId', 'accountId', 'manifest', 'resources', 'deployment', 'artifact']);
 const CANDIDATE_RESOURCE_KEYS = new Set(['kind', 'name', 'providerId', 'createdByTransaction', 'dimensions', 'metric']);
 const MUTATION_KEYS = new Set(['operation', 'status', 'classification', 'resource', 'reason', 'recordedAt']);
-const ROLLBACK_ACTION_KEYS = new Set(['resource', 'name', 'providerId', 'state', 'reason']);
+const ROLLBACK_ACTION_KEYS = new Set(['resource', 'name', 'providerId', 'dimensions', 'metric', 'state', 'reason']);
 const RESOURCE_KINDS = new Set(['worker', 'd1', 'vectorize']);
 const LEDGER_STATES = new Set(['planned', 'provisioning', 'failed', 'validated', 'candidate_deployed', 'rolled_back']);
 const MUTATION_STATES = new Set(['started', 'succeeded', 'failed', 'blocked']);
@@ -331,6 +331,8 @@ function assertLedgerShape(ledger) {
     if (!RESOURCE_KINDS.has(action.resource)) throw new Error(`ledger.rollback.actions[${index}].resource is invalid`);
     if (action.name !== undefined) assertSafeText(action.name, `ledger.rollback.actions[${index}].name`);
     if (action.providerId !== undefined) assertProviderId(action.providerId, `ledger.rollback.actions[${index}].providerId`, { worker: action.resource === 'worker' });
+    if (action.dimensions !== undefined && (!Number.isInteger(action.dimensions) || action.dimensions < 1)) throw new Error(`ledger.rollback.actions[${index}].dimensions is invalid`);
+    if (action.metric !== undefined) assertSafeText(action.metric, `ledger.rollback.actions[${index}].metric`);
     assertSafeText(action.state, `ledger.rollback.actions[${index}].state`);
     if (action.reason !== undefined) assertSafeText(action.reason, `ledger.rollback.actions[${index}].reason`);
   });

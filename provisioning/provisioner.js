@@ -2,7 +2,7 @@ import { readFile, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { materializeResourceNames, renderBootstrapConfig, renderCandidateConfig } from './config.js';
 import { computeArtifactDigest } from './artifact.js';
-import { canonicalJson, createCandidate, validateReleaseManifest, verifyCandidate } from './contract.js';
+import { canonicalJson, createCandidate, validateReleaseManifest, validateTransactionId, verifyCandidate } from './contract.js';
 import { createLedger, normalizeValidationChecks, recordMutation, updateLedger, verifyLedgerIntegrity } from './ledger.js';
 import { withGeneratedBearerSecret } from './secrets.js';
 import { isWorkerVersionId } from './wrangler-provider.js';
@@ -270,6 +270,12 @@ async function verifyRecordedResource({ provider, kind, resource, configPath }) 
 
 async function checkCollisions({ inventory, plan, ledger, provider, configPath }) {
   for (const kind of ['worker', 'd1', 'vectorize']) {
+    const recorded = ledger.created[kind];
+    if (recorded && preExistingResource(ledger, kind, recorded)) {
+      throw new ProvisioningError('pre_existing_resource_conflict', `resume-${kind}`);
+    }
+  }
+  for (const kind of ['worker', 'd1', 'vectorize']) {
     const expected = plan[kind];
     const current = kind === 'worker'
       ? inventory.worker?.name === expected.name ? inventory.worker : null
@@ -290,6 +296,9 @@ async function checkCollisions({ inventory, plan, ledger, provider, configPath }
 async function createResource({ kind, ledger, plan, inventory, provider, store, clock, operation, create }) {
   const recorded = ledger.created[kind];
   if (recorded) {
+    if (preExistingResource(ledger, kind, recorded)) {
+      throw new ProvisioningError('pre_existing_resource_conflict', `resume-${kind}`);
+    }
     if (recorded.createdByTransaction !== true || !hasSucceededCreation(ledger, kind, recorded)) {
       throw new ProvisioningError('uncertain_resource_ownership', `resume-${kind}`);
     }
@@ -651,6 +660,7 @@ async function provisionInternal(options) {
 
 export async function provision(options) {
   const transactionId = options?.transactionId;
+  if (transactionId !== undefined && !options?.ledger) validateTransactionId(transactionId);
   const existingLedger = options?.ledger || (options?.ledgerStore && typeof options.ledgerStore.load === 'function' && transactionId ? await options.ledgerStore.load(transactionId) : null);
   if (existingLedger && transactionId && existingLedger.transactionId !== transactionId) {
     throw new ProvisioningError('transaction_id_mismatch', 'resume');
@@ -695,8 +705,57 @@ function preExistingResource(ledger, kind, owned) {
   )) || null;
 }
 
+function validTransactionOwnedResource(ledger, kind, resource) {
+  return Boolean(
+    resource
+    && resource.kind === kind
+    && resource.createdByTransaction === true
+    && hasSucceededCreation(ledger, kind, resource)
+  );
+}
+
+function matchingDeleteClassification(state) {
+  return state === 'deleted' ? 'delete_succeeded' : state === 'already_absent' ? 'delete_absent' : null;
+}
+
+function hasMatchingSuccessfulDelete(ledger, kind, owned, action) {
+  const classification = matchingDeleteClassification(action?.state);
+  if (!classification) return false;
+  return ledger.mutations.some((mutation) => (
+    mutation.operation === `delete-${kind}`
+    && mutation.status === 'succeeded'
+    && mutation.classification === classification
+    && canonicalJson(mutation.resource) === canonicalJson(owned)
+  ));
+}
+
+function rollbackActionMatchesCompletion(ledger, kind, action) {
+  const owned = ledger.created[kind];
+  if (!validTransactionOwnedResource(ledger, kind, owned)) return false;
+  if (action?.resource !== kind || action.name !== owned.name || action.providerId !== owned.providerId) return false;
+  if (kind === 'vectorize' && (action.dimensions !== owned.dimensions || action.metric !== owned.metric)) return false;
+  return hasMatchingSuccessfulDelete(ledger, kind, owned, action);
+}
+
 function rollbackCompleted(ledger, kind) {
-  return ledger.rollback.actions.some((action) => action.resource === kind && ['deleted', 'already_absent'].includes(action.state));
+  return ledger.rollback.actions.some((action) => (
+    ['deleted', 'already_absent'].includes(action.state)
+    && rollbackActionMatchesCompletion(ledger, kind, action)
+  ));
+}
+
+function unboundRollbackCompletion(ledger) {
+  return ledger.rollback.actions.find((action) => (
+    ['deleted', 'already_absent'].includes(action.state)
+    && !rollbackActionMatchesCompletion(ledger, action.resource, action)
+  )) || null;
+}
+
+function canReturnRollbackTerminal(ledger) {
+  if (unboundRollbackCompletion(ledger)) return false;
+  if (ledger.rollback.state === 'blocked') return true;
+  if (ledger.rollback.state !== 'rolled_back') return false;
+  return ['vectorize', 'd1', 'worker'].every((kind) => !ledger.created[kind] || rollbackCompleted(ledger, kind));
 }
 
 function cleanupErrorIsInterrupted(error) {
@@ -708,6 +767,7 @@ function rollbackActionFor(kind, owned, state, reason) {
     resource: kind,
     name: owned?.name,
     providerId: owned?.providerId,
+    ...(kind === 'vectorize' && owned?.dimensions !== undefined ? { dimensions: owned.dimensions, metric: owned.metric } : {}),
     state,
     ...(reason ? { reason } : {}),
   };
@@ -732,7 +792,7 @@ export async function rollback({ ledger, provider, ledgerStore, configPath, cloc
   if (identity?.accountId?.toLowerCase() !== ledger.account.accountId?.toLowerCase() || identity?.profile !== ledger.account.profile) {
     throw new ProvisioningError('account_context_changed', 'rollback');
   }
-  if (ledger.rollback.state === 'rolled_back' || ledger.rollback.state === 'blocked') return ledger;
+  if (canReturnRollbackTerminal(ledger)) return ledger;
   let next = updateLedger(ledger, { rollback: { ...ledger.rollback, state: 'running' } }, now(clock));
   await save(ledgerStore, next);
   if (!next.created.worker && pendingCreateIntent(next, 'worker')) {
@@ -871,6 +931,18 @@ export async function rollback({ ledger, provider, ledgerStore, configPath, cloc
     next = setMutation(next, `delete-${kind}`, 'succeeded', owned, clock, { classification: 'delete_succeeded' });
     next = rollbackAction(next, rollbackActionFor(kind, owned, 'deleted'), clock);
     await save(ledgerStore, next);
+  }
+
+  const unboundCompletion = unboundRollbackCompletion(next);
+  if (unboundCompletion) {
+    next = rollbackAction(next, {
+      resource: unboundCompletion.resource,
+      state: 'completion_unproven',
+      reason: 'rollback completion lacked exact ownership and delete provenance',
+    }, clock);
+    next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
+    await save(ledgerStore, next);
+    return next;
   }
 
   next = updateLedger(next, { state: 'rolled_back', rollback: { ...next.rollback, state: 'rolled_back' } }, now(clock));

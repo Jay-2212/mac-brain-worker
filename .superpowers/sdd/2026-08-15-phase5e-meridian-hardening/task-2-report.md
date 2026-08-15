@@ -89,6 +89,55 @@ git diff --check
 exit 0
 ```
 
+## Fix round 3
+
+The three remaining adversarial gaps are addressed on the requested worktree.
+No live Wrangler, Cloudflare, or other provider call was made.
+
+### Fixes
+
+1. Fresh requests validate a supplied `transactionId` with
+   `validateTransactionId` before ledger loading or provider work. Explicit
+   signed-ledger validation and valid transaction mismatch handling remain
+   unchanged.
+2. Rollback completion now requires the exact transaction-owned
+   `ledger.created` resource, including Vectorize immutable attributes, valid
+   create provenance, and a matching successful `delete_succeeded` or
+   exact-absence `delete_absent` mutation. Unbound completion markers prevent
+   terminal shortcuts, force exact cleanup when ownership is valid, and end
+   fail-closed rather than returning `rolled_back`.
+3. Resume collision preflight rejects any recorded resource that overlaps the
+   immutable `preExisting` snapshot by name or provider ID before exact
+   provider-ID reads or later resource mutation.
+
+### Regression coverage
+
+- Fresh invalid transaction IDs assert zero provider calls.
+- Resume overlap is covered for both pre-existing name and provider-ID
+  matches, with zero exact Vectorize reads or creates.
+- Forged `deleted`/`already_absent` completion-shaped markers are exercised
+  for both `rolled_back` and `blocked` terminal states and must inspect/delete
+  the exact owned resource before failing closed.
+
+### Verification
+
+```text
+npm test -- test/provisioner.test.js test/provisioning-ledger.test.js test/wrangler-provider.test.js
+3 files passed, 121 tests passed
+
+npm test
+26 files passed, 356 tests passed
+
+npm run typecheck
+exit 0
+
+node --check provisioning/ledger.js && node --check provisioning/provisioner.js
+exit 0
+
+git diff --check
+exit 0
+```
+
 All tests use local fakes, temporary files, or deterministic provider seams;
 no live provider state was read or mutated.
 

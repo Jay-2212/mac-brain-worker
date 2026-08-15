@@ -665,6 +665,44 @@ describe('transactional provisioning', () => {
     expect(provider.calls).toEqual([]);
   });
 
+  it('rejects an invalid fresh transaction ID before any provider call', async () => {
+    const provider = new FakeProvider();
+
+    await expect(provision(options(provider, memoryStore(), 'invalid transaction id'))).rejects.toThrow(/transactionId/i);
+    expect(provider.calls).toEqual([]);
+  });
+
+  it.each([
+    ['name', (resource) => ({ ...resource, providerId: 'pre-existing-provider-id' })],
+    ['provider ID', (resource) => ({ ...resource, name: 'pre-existing-index' })],
+  ])('rejects a resume when created vectorize resource overlaps immutable pre-existing context by %s before exact reads', async (_match, makePreExisting) => {
+    const transactionId = `tx-resume-pre-existing-${_match.replace(' ', '-')}`;
+    const names = materializeResourceNames(MANIFEST, transactionId);
+    const owned = {
+      kind: 'vectorize',
+      name: names.vectorize.name,
+      providerId: names.vectorize.name,
+      dimensions: MANIFEST.resources.vectorize.dimensions,
+      metric: MANIFEST.resources.vectorize.metric,
+      createdByTransaction: true,
+    };
+    const preExisting = makePreExisting(owned);
+    const provider = new FakeProvider({ preExisting: { vectorize: [preExisting] } });
+    const store = memoryStore();
+    const baseLedger = createLedger({
+      transactionId,
+      manifest: MANIFEST,
+      account: ACCOUNT,
+      inventory: { worker: null, d1: [], vectorize: [preExisting] },
+      now: '2026-08-14T12:00:00.000Z',
+    });
+    const conflictedLedger = signedCreateLedger(baseLedger, 'vectorize', owned);
+
+    await expect(provision(options(provider, store, transactionId, { ledger: conflictedLedger }))).rejects.toMatchObject({ code: 'pre_existing_resource_conflict' });
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'inspect-vectorize')).toBe(false);
+    expect(provider.calls.some((call) => call === 'create-vectorize')).toBe(false);
+  });
+
   it('fails closed when the runtime config path does not contain the rendered account-bound config', async () => {
     const provider = new FakeProvider();
     const store = memoryStore();
@@ -797,6 +835,35 @@ describe('transactional provisioning', () => {
 });
 
 describe('ownership-safe rollback', () => {
+  it.each(['rolled_back', 'blocked'])('does not trust an unbound %s rollback completion marker', async (terminalState) => {
+    const transactionId = `tx-rollback-forged-${terminalState}`;
+    const provider = new FakeProvider();
+    const store = memoryStore();
+    const names = materializeResourceNames(MANIFEST, transactionId);
+    const owned = {
+      kind: 'vectorize',
+      name: names.vectorize.name,
+      providerId: names.vectorize.name,
+      dimensions: MANIFEST.resources.vectorize.dimensions,
+      metric: MANIFEST.resources.vectorize.metric,
+      createdByTransaction: true,
+    };
+    provider.resources.vectorize.push(clone(owned));
+    const baseLedger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+    const forgedLedger = resignLedger({
+      ...signedCreateLedger(baseLedger, 'vectorize', owned),
+      rollback: { state: terminalState, actions: [{ resource: 'vectorize', state: 'already_absent' }] },
+      updatedAt: '2026-08-14T12:00:03.000Z',
+    });
+
+    const result = await rollback({ ledger: forgedLedger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'inspect-vectorize')).toBe(true);
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'delete-vectorize')).toBe(true);
+    expect(result.rollback.state).not.toBe('rolled_back');
+    expect(provider.resources.vectorize).toEqual([]);
+  });
+
   it('deletes only exact transaction-owned resources and is idempotent', async () => {
     const provider = new FakeProvider();
     const store = memoryStore();
