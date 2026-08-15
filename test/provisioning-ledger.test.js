@@ -77,6 +77,67 @@ describe('nonsecret transaction ledger', () => {
     expect(next.mutations[0].classification).toBe('create_intent');
   });
 
+  it('requires a preceding durable create intent before accepting a successful create marker', () => {
+    const transactionId = 'tx-ledger-create-intent';
+    const names = {
+      name: 'meridian-d1-tx-ledger-create-intent',
+      providerId: 'd1-meridian-d1-tx-ledger-create-intent',
+    };
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY, now: '2026-08-14T12:00:00.000Z' });
+    const ownedLedger = updateLedger(ledger, {
+      created: { ...ledger.created, d1: { kind: 'd1', ...names, createdByTransaction: true } },
+    }, '2026-08-14T12:00:01.000Z');
+
+    expect(() => recordMutation(ownedLedger, {
+      operation: 'create-d1',
+      status: 'succeeded',
+      resource: { kind: 'd1', ...names, createdByTransaction: true },
+    }, '2026-08-14T12:00:02.000Z')).toThrow(/intent|preceding/i);
+  });
+
+  it('rejects a successful create marker without matching durable ledger ownership', () => {
+    const transactionId = 'tx-ledger-create-ownership';
+    const names = {
+      name: 'meridian-d1-tx-ledger-create-ownership',
+      providerId: 'd1-meridian-d1-tx-ledger-create-ownership',
+    };
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY, now: '2026-08-14T12:00:00.000Z' });
+    const intentLedger = recordMutation(ledger, {
+      operation: 'create-d1',
+      status: 'started',
+      resource: { name: names.name },
+    }, '2026-08-14T12:00:01.000Z');
+
+    expect(() => recordMutation(intentLedger, {
+      operation: 'create-d1',
+      status: 'succeeded',
+      resource: { kind: 'd1', ...names, createdByTransaction: true },
+    }, '2026-08-14T12:00:02.000Z')).toThrow(/created|ownership|durable/i);
+  });
+
+  it('rejects a successful create marker whose resource differs from durable ledger ownership', () => {
+    const transactionId = 'tx-ledger-create-match';
+    const names = {
+      name: 'meridian-d1-tx-ledger-create-match',
+      providerId: 'd1-meridian-d1-tx-ledger-create-match',
+    };
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY, now: '2026-08-14T12:00:00.000Z' });
+    const intentLedger = recordMutation(ledger, {
+      operation: 'create-d1',
+      status: 'started',
+      resource: { name: names.name },
+    }, '2026-08-14T12:00:01.000Z');
+    const ownedLedger = updateLedger(intentLedger, {
+      created: { ...intentLedger.created, d1: { kind: 'd1', ...names, createdByTransaction: true } },
+    }, '2026-08-14T12:00:01.500Z');
+
+    expect(() => recordMutation(ownedLedger, {
+      operation: 'create-d1',
+      status: 'succeeded',
+      resource: { kind: 'd1', name: names.name, providerId: 'd1-different', createdByTransaction: true },
+    }, '2026-08-14T12:00:02.000Z')).toThrow(/match|ownership|created/i);
+  });
+
   it('requires a durable Worker provider identity in transaction-owned state', () => {
     const ledger = createLedger({ transactionId: 'tx-ledger-worker-id', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY, now: '2026-08-14T12:00:00.000Z' });
     const worker = {
@@ -138,6 +199,17 @@ describe('nonsecret transaction ledger', () => {
     expect(() => updateLedger(ledger, {
       account: { profile: 'meridian', accountId: 'not-an-account-id' },
     })).toThrow(/account|identity/i);
+  });
+
+  it('rejects signed account/profile and transaction identity rebinding', () => {
+    const ledger = createLedger({ transactionId: 'tx-ledger-immutable-context', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY });
+
+    expect(() => updateLedger(ledger, {
+      account: { profile: 'other-profile', accountId: 'c'.repeat(32) },
+    })).toThrow(/immutable|context|identity/i);
+    expect(() => updateLedger(ledger, {
+      transactionId: 'tx-ledger-rebound',
+    })).toThrow(/immutable|context|identity/i);
   });
 
   it('persists atomically with private file permissions and rejects secret material', async () => {

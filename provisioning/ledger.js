@@ -154,6 +154,24 @@ function assertMutationShape(mutation, field = 'mutation') {
   if (mutation.recordedAt !== undefined) assertSafeText(mutation.recordedAt, `${field}.recordedAt`);
 }
 
+function assertCreateMutationInvariants(ledger) {
+  for (const kind of ['worker', 'd1', 'vectorize']) {
+    const operation = `create-${kind}`;
+    ledger.mutations.forEach((mutation, index) => {
+      if (mutation.operation !== operation || mutation.status !== 'succeeded') return;
+      const hasIntent = ledger.mutations.slice(0, index).some((candidate) => candidate.operation === operation && candidate.status === 'started');
+      if (!hasIntent) throw new Error(`ledger.mutations[${index}] successful create has no preceding durable intent`);
+      const owned = ledger.created[kind];
+      if (!owned || owned.createdByTransaction !== true || typeof owned.providerId !== 'string') {
+        throw new Error(`ledger.mutations[${index}] successful create has no durable ledger ownership`);
+      }
+      if (canonicalJson(mutation.resource) !== canonicalJson(owned)) {
+        throw new Error(`ledger.mutations[${index}] successful create does not match ledger.created.${kind}`);
+      }
+    });
+  }
+}
+
 export function normalizeValidationChecks(checks) {
   if (!Array.isArray(checks)) throw new Error('validation checks must be an array');
   return checks.map((check, index) => {
@@ -236,6 +254,7 @@ function assertLedgerShape(ledger) {
   }
   if (!Array.isArray(ledger.mutations)) throw new Error('ledger.mutations must be an array');
   ledger.mutations.forEach((mutation, index) => assertMutationShape(mutation, `ledger.mutations[${index}]`));
+  assertCreateMutationInvariants(ledger);
   if (ledger.deployment !== null) {
     assertOnlyKeys(ledger.deployment, new Set(['workerName', 'versionId', 'state']), 'ledger.deployment');
     assertSafeText(ledger.deployment.workerName, 'ledger.deployment.workerName');
@@ -351,6 +370,13 @@ export function updateLedger(ledger, patch, now = new Date()) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('ledger patch must be an object');
   assertIntegrity(ledger);
   const next = { ...clone(ledger), ...clone(patch), updatedAt: nowIso(now) };
+  const sameTransaction = next.transactionId === ledger.transactionId;
+  const sameAccount = next.account && ledger.account
+    && next.account.profile === ledger.account.profile
+    && typeof next.account.accountId === 'string'
+    && typeof ledger.account.accountId === 'string'
+    && next.account.accountId.toLowerCase() === ledger.account.accountId.toLowerCase();
+  if (!sameTransaction || !sameAccount) throw new Error('ledger transaction identity and account context are immutable');
   const signed = withIntegrity(next);
   assertLedgerShape(signed);
   assertNonsecret(signed);

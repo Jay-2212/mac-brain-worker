@@ -113,9 +113,10 @@ function inferredMutationClassification(operation, status) {
 }
 
 function isAmbiguousCreateError(error) {
-  if (error?.ambiguous === true || error?.name === 'AbortError') return true;
+  if (error?.ambiguous === true || error?.name === 'AbortError' || error?.retryable === true) return true;
   return new Set([
     'provider_timeout',
+    'provider_unavailable',
     'provider_response_invalid',
     'provider_identity_invalid',
     'provider_command_failed',
@@ -707,7 +708,6 @@ export async function rollback({ ledger, provider, ledgerStore, configPath, cloc
   if (ledger.rollback.state === 'rolled_back' || ledger.rollback.state === 'blocked') return ledger;
   let next = updateLedger(ledger, { rollback: { ...ledger.rollback, state: 'running' } }, now(clock));
   await save(ledgerStore, next);
-  const workerName = next.created.worker?.name || materializeResourceNames(next.manifest, next.transactionId).worker.name;
   if (!next.created.worker && pendingCreateIntent(next, 'worker')) {
     next = rollbackAction(next, { resource: 'worker', state: 'ownership_unproven', reason: 'create result was not durably recorded' }, clock);
     next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
@@ -771,18 +771,6 @@ export async function rollback({ ledger, provider, ledgerStore, configPath, cloc
     }
 
     if (!current) {
-      if (typeof provider.inventory === 'function') {
-        let inventory;
-        try {
-          inventory = await provider.inventory({ workerName, configPath });
-        } catch {
-          return saveRollbackFailure({ ledger: next, kind, owned, state: 'absence_unverified', rollbackState: 'failed', ledgerStore, clock });
-        }
-        const inventoryResources = kind === 'worker' ? (inventory.worker ? [inventory.worker] : []) : (inventory[kind] || []);
-        if (inventoryResources.some((resource) => resource?.name === owned.name || resource?.providerId === owned.providerId)) {
-          return saveRollbackFailure({ ledger: next, kind, owned, state: 'ownership_mismatch', rollbackState: 'blocked', ledgerStore, clock });
-        }
-      }
       next = setMutation(next, `delete-${kind}`, 'succeeded', owned, clock, {
         classification: 'delete_absent',
         reason: 'exact provider identity is already absent',

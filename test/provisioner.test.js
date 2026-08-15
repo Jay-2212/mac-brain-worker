@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { computeArtifactDigest } from '../provisioning/artifact.js';
 import { materializeResourceNames } from '../provisioning/config.js';
+import { canonicalJson, sha256Text } from '../provisioning/contract.js';
 import { createLedger, recordMutation, updateLedger } from '../provisioning/ledger.js';
 import { provision, rollback } from '../provisioning/provisioner.js';
 import { TEST_VERSION_ID } from './worker-version-ids.js';
@@ -58,8 +59,14 @@ function clone(value) {
   return structuredClone(value);
 }
 
+function resignLedger(ledger) {
+  const unsigned = clone(ledger);
+  delete unsigned.integrityDigest;
+  return { ...unsigned, integrityDigest: `sha256:${sha256Text(canonicalJson(unsigned))}` };
+}
+
 class FakeProvider {
-  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true, atomicWorkerReservation = true, migrationRetrySafe = false, migrationState = 'applied', migrationApplied = null, observedWorkerName = null, deleteNoOp = false, deleteReplacement = null, account = ACCOUNT, crashAfterCreate = null, deleteFailAt = null, deleteInterruptAt = null, inspectFailAt = null } = {}) {
+  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true, atomicWorkerReservation = true, migrationRetrySafe = false, migrationState = 'applied', migrationApplied = null, observedWorkerName = null, deleteNoOp = false, deleteReplacement = null, account = ACCOUNT, crashAfterCreate = null, createOutcomeError = null, deleteFailAt = null, deleteInterruptAt = null, inspectFailAt = null } = {}) {
     this.failAt = failAt;
     this.vectorizeAttributesDrift = vectorizeAttributesDrift;
     this.migrationRetrySafe = migrationRetrySafe;
@@ -71,6 +78,7 @@ class FakeProvider {
     this.deleteReplacement = deleteReplacement;
     this.account = account;
     this.crashAfterCreate = crashAfterCreate;
+    this.createOutcomeError = createOutcomeError;
     this.deleteFailAt = deleteFailAt;
     this.deleteInterruptAt = deleteInterruptAt;
     this.inspectFailAt = inspectFailAt;
@@ -94,6 +102,14 @@ class FakeProvider {
       error.code = `fake_${operation}_failed`;
       throw error;
     }
+  }
+
+  createOutcomeErrorFor(kind) {
+    if (this.createOutcomeError?.kind !== kind) return null;
+    const error = new Error('provider create outcome is unresolved');
+    error.code = this.createOutcomeError.code;
+    if (this.createOutcomeError.retryable !== undefined) error.retryable = this.createOutcomeError.retryable;
+    return error;
   }
 
   async identify() {
@@ -127,8 +143,11 @@ class FakeProvider {
     this.configPaths.push({ operation: 'reserve-worker', configPath });
     this.maybeFail('reserve-worker');
     if (this.resources.worker) throw new Error('worker name already exists');
+    const outcomeError = this.createOutcomeErrorFor('worker');
+    if (outcomeError && !this.createOutcomeError.persistResource) throw outcomeError;
     const resource = { kind: 'worker', name: workerName, providerId: WORKER_PROVIDER_ID };
     this.resources.worker = clone(resource);
+    if (outcomeError) throw outcomeError;
     if (this.crashAfterCreate === 'worker') {
       throw Object.assign(new Error('provider outcome is ambiguous'), { code: 'provider_timeout', ambiguous: true });
     }
@@ -139,8 +158,11 @@ class FakeProvider {
     this.calls.push('create-d1');
     this.configPaths.push({ operation: 'create-d1', configPath });
     this.maybeFail('d1');
+    const outcomeError = this.createOutcomeErrorFor('d1');
+    if (outcomeError && !this.createOutcomeError.persistResource) throw outcomeError;
     const resource = { kind: 'd1', name, providerId: `d1-${name}` };
     this.resources.d1.push(resource);
+    if (outcomeError) throw outcomeError;
     if (this.crashAfterCreate === 'd1') {
       throw Object.assign(new Error('provider outcome is ambiguous'), { code: 'provider_timeout', ambiguous: true });
     }
@@ -151,8 +173,11 @@ class FakeProvider {
     this.calls.push('create-vectorize');
     this.configPaths.push({ operation: 'create-vectorize', configPath });
     this.maybeFail('vectorize');
+    const outcomeError = this.createOutcomeErrorFor('vectorize');
+    if (outcomeError && !this.createOutcomeError.persistResource) throw outcomeError;
     const resource = { kind: 'vectorize', name, providerId: name, dimensions: this.vectorizeAttributesDrift ? dimensions / 2 : dimensions, metric };
     this.resources.vectorize.push(resource);
+    if (outcomeError) throw outcomeError;
     if (this.crashAfterCreate === 'vectorize') {
       throw Object.assign(new Error('provider outcome is ambiguous'), { code: 'provider_timeout', ambiguous: true });
     }
@@ -362,6 +387,31 @@ describe('transactional provisioning', () => {
     expect(provider.calls.filter((call) => call === `create-${kind}` || call === 'reserve-worker' && kind === 'worker')).toHaveLength(1);
   });
 
+  it.each([
+    ['worker', 'provider_unavailable'],
+    ['d1', 'provider_unavailable'],
+    ['vectorize', 'provider_unavailable'],
+    ['worker', 'provider_http_error'],
+    ['d1', 'provider_http_error'],
+    ['vectorize', 'provider_http_error'],
+  ])('treats retryable %s during %s create as unresolved ownership and never retries it', async (kind, code) => {
+    const provider = new FakeProvider({ createOutcomeError: { kind, code, retryable: true } });
+    const store = memoryStore();
+    const transactionId = `tx-retryable-${kind}-${code}`;
+    const createCall = kind === 'worker' ? 'reserve-worker' : `create-${kind}`;
+
+    await expect(provision(options(provider, store, transactionId))).rejects.toMatchObject({ code });
+    expect(store.get().mutations.at(-1)).toMatchObject({
+      operation: `create-${kind}`,
+      status: 'blocked',
+      classification: 'ambiguous',
+    });
+
+    provider.createOutcomeError = null;
+    await expect(provision(options(provider, store, transactionId))).rejects.toMatchObject({ code: 'uncertain_resource_ownership' });
+    expect(provider.calls.filter((call) => call === createCall)).toHaveLength(1);
+  });
+
   it('fails closed on an ambiguous Worker response even when no resource is visible on retry', async () => {
     const provider = new FakeProvider();
     const originalReserve = provider.reserveWorker.bind(provider);
@@ -527,6 +577,28 @@ describe('transactional provisioning', () => {
     const ledger = createLedger({ transactionId: 'tx-ledger-original', manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
 
     await expect(provision(options(provider, store, 'tx-requested-different', { ledger }))).rejects.toMatchObject({ code: 'transaction_id_mismatch' });
+    expect(provider.calls).toEqual([]);
+  });
+
+  it('rejects a signed successful create marker without durable ownership before resume can create again', async () => {
+    const transactionId = 'tx-invalid-success-marker';
+    const names = materializeResourceNames(MANIFEST, transactionId);
+    const provider = new FakeProvider();
+    const store = memoryStore();
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+    const invalidLedger = resignLedger({
+      ...ledger,
+      updatedAt: '2026-08-14T12:00:01.000Z',
+      mutations: [{
+        operation: 'create-d1',
+        status: 'succeeded',
+        classification: 'create_succeeded',
+        resource: { kind: 'd1', name: names.d1.name, providerId: `d1-${names.d1.name}`, createdByTransaction: true },
+        recordedAt: '2026-08-14T12:00:01.000Z',
+      }],
+    });
+
+    await expect(provision(options(provider, store, transactionId, { ledger: invalidLedger }))).rejects.toMatchObject({ code: 'ledger_integrity_invalid' });
     expect(provider.calls).toEqual([]);
   });
 
@@ -747,7 +819,9 @@ describe('ownership-safe rollback', () => {
     const store = memoryStore();
     const result = await provision(options(provider, store, 'tx-rollback-exact-absence'));
     provider.resources.vectorize = [];
-    provider.inventory = undefined;
+    provider.inventory = async () => {
+      throw Object.assign(new Error('inventory is unavailable'), { code: 'provider_unavailable', retryable: true });
+    };
 
     const rolledBack = await rollback({ ledger: result.ledger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
 
@@ -819,14 +893,15 @@ describe('ownership-safe rollback', () => {
     const transactionId = 'tx-rollback-002';
     const names = materializeResourceNames(MANIFEST, transactionId);
     const provider = new FakeProvider({ preExisting: { d1: [{ kind: 'd1', name: names.d1.name, providerId: 'different-id' }] } });
-    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [{ kind: 'd1', name: names.d1.name, providerId: 'different-id' }], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
     const ownedLedger = updateLedger(ledger, { created: { ...ledger.created, d1: { kind: 'd1', name: names.d1.name, providerId: 'owned-id', createdByTransaction: true } } }, '2026-08-14T12:00:01.000Z');
-    const recordedLedger = recordMutation(ownedLedger, { operation: 'create-d1', status: 'succeeded', resource: { kind: 'd1', name: names.d1.name, providerId: 'owned-id' } }, '2026-08-14T12:00:02.000Z');
+    const intentLedger = recordMutation(ownedLedger, { operation: 'create-d1', status: 'started', resource: { name: names.d1.name } }, '2026-08-14T12:00:01.500Z');
+    const recordedLedger = recordMutation(intentLedger, { operation: 'create-d1', status: 'succeeded', resource: { kind: 'd1', name: names.d1.name, providerId: 'owned-id', createdByTransaction: true } }, '2026-08-14T12:00:02.000Z');
     const store = memoryStore();
 
     const result = await rollback({ ledger: recordedLedger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
     expect(result.rollback.state).toBe('blocked');
-    expect(result.rollback.actions).toEqual([expect.objectContaining({ resource: 'd1', state: 'ownership_mismatch' })]);
+    expect(result.rollback.actions).toEqual([expect.objectContaining({ resource: 'd1', state: 'pre_existing_resource' })]);
     expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'delete-d1')).toBe(false);
   });
 
