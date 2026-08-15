@@ -111,6 +111,44 @@ describe('Meridian control protocol', () => {
     expect(calls.at(-1)[0]).toBe('deleteSource');
   });
 
+  it('does not start a synthetic source when cleanup state cannot be persisted', async () => {
+    const calls = { version: 0, begin: 0, deleteSource: 0 };
+    const result = await dispatchControl({ control_version: '1.0.0', action: 'probe' }, {
+      stateStore: {
+        async read() { return { version: 2, sources: {} }; },
+        async write() { throw new Error('state unavailable'); },
+      },
+      client: {
+        async version() { calls.version += 1; return { api_version: '1.0.0' }; },
+        async diagnostics() { return { ok: true }; },
+        async begin() { calls.begin += 1; },
+        async ingest() {},
+        async commit() {},
+        async search() { return { results: [] }; },
+        async deleteSource() { calls.deleteSource += 1; return { ok: false }; },
+      },
+    });
+    expect(result).toMatchObject({ status: 'failed', code: 'state_persist_failed', exit_code: 2 });
+    expect(calls).toEqual({ version: 0, begin: 0, deleteSource: 0 });
+  });
+
+  it('bounds a stalled semantic probe and still attempts cleanup', async () => {
+    const deleteSource = vi.fn(async () => ({ ok: true }));
+    const result = await Promise.race([
+      dispatchControl({ control_version: '1.0.0', action: 'probe' }, {
+        client: {
+          version: async () => new Promise(() => {}),
+          deleteSource,
+        },
+        probeTimeoutMs: 20,
+        probeCleanupTimeoutMs: 20,
+      }),
+      new Promise((resolve) => setTimeout(() => resolve({ status: 'timed_out' }), 100)),
+    ]);
+    expect(result).toMatchObject({ status: 'failed', code: 'probe_timeout', readiness: { cleanup: 'ok' } });
+    expect(deleteSource).toHaveBeenCalledTimes(1);
+  });
+
   it('classifies a cleanup failure as recoverable', async () => {
     const client = {
       version: async () => ({ api_version: '1.0.0' }),

@@ -28,6 +28,9 @@ const PROBE_QUERY = 'Meridian semantic control probe';
 const PROBE_RELATIVE_PATH = 'meridian-probe.txt';
 const PROBE_CLEANUP_SCOPE = 'probe-cleanup-v1';
 const PROBE_CLEANUP_PATH = 'meridian-probe-cleanup';
+const DEFAULT_PROBE_TIMEOUT_MS = 30_000;
+const DEFAULT_PROBE_CLEANUP_TIMEOUT_MS = 10_000;
+const MAX_PROBE_TIMEOUT_MS = 120_000;
 const SAFE_SKIP_CODES = new Set([
   'unsupported', 'encrypted', 'oversized', 'permission_denied',
   'symlink_unsupported', 'invalid_utf8', 'unavailable', 'read_failed',
@@ -158,7 +161,7 @@ async function preview(request, dependencies) {
         counts.skipped += 1;
         const code = boundedSkipCode(entry.skip?.code);
         skipped[code] = (skipped[code] ?? 0) + 1;
-        if (['permission_denied', 'unavailable', 'read_failed', 'discovery_failed'].includes(code)) {
+        if (['permission_denied', 'unavailable', 'read_failed', 'discovery_failed', 'symlink_unsupported'].includes(code)) {
           complete = false;
           uncertain = true;
         }
@@ -183,7 +186,7 @@ async function preview(request, dependencies) {
         counts.skipped += 1;
         const code = boundedSkipCode(file.skip?.code);
         skipped[code] = (skipped[code] ?? 0) + 1;
-        if (['permission_denied', 'unavailable', 'read_failed', 'discovery_failed'].includes(code)) {
+        if (['permission_denied', 'unavailable', 'read_failed', 'discovery_failed', 'symlink_unsupported'].includes(code)) {
           complete = false;
           uncertain = true;
         }
@@ -264,7 +267,7 @@ function acknowledged(value) {
 
 function probeFailureCode(error) {
   const code = errorCode(error, 'probe_failed');
-  return ['remote_failed', 'remote_unavailable', 'core_token_missing', 'remote_url_invalid', 'version_mismatch', 'not_ready', 'search_mismatch'].includes(code)
+  return ['remote_failed', 'remote_unavailable', 'core_token_missing', 'remote_url_invalid', 'version_mismatch', 'not_ready', 'search_mismatch', 'probe_timeout', 'cancelled'].includes(code)
     ? code
     : 'probe_failed';
 }
@@ -298,6 +301,54 @@ async function persistProbeCleanup(stateStore, sourceId, generation) {
     return true;
   } catch {
     return false;
+  }
+}
+
+async function removeProbeCleanup(stateStore, sourceId) {
+  try {
+    const state = await stateStore.read();
+    const next = structuredClone(state);
+    delete next.sources[sourceId];
+    await stateStore.write(next);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function boundedProbeTimeout(value, fallback) {
+  return Number.isSafeInteger(value) && value >= 1 && value <= MAX_PROBE_TIMEOUT_MS ? value : fallback;
+}
+
+async function withProbeTimeout(operation, timeoutMs, parentSignal) {
+  if (parentSignal?.aborted) throw new ControlError('cancelled');
+  const controller = new AbortController();
+  let parentAbort;
+  let timer;
+  let rejectTimeout;
+  let rejectParent;
+  const timeout = new Promise((_, reject) => { rejectTimeout = reject; });
+  const parent = new Promise((_, reject) => { rejectParent = reject; });
+  if (parentSignal) {
+    parentAbort = () => {
+      controller.abort();
+      rejectParent(new ControlError('cancelled'));
+    };
+    parentSignal.addEventListener('abort', parentAbort, { once: true });
+  }
+  timer = setTimeout(() => {
+    controller.abort();
+    rejectTimeout(new ControlError('probe_timeout'));
+  }, timeoutMs);
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => operation(controller.signal)),
+      timeout,
+      ...(parentSignal ? [parent] : []),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    if (parentSignal && parentAbort) parentSignal.removeEventListener('abort', parentAbort);
   }
 }
 
@@ -353,26 +404,45 @@ async function probe(request, dependencies) {
   const generation = `g-${createHash('sha256').update(`probe\u0000${sourceId}`, 'utf8').digest('hex')}`;
   const contentHash = `sha256:${createHash('sha256').update(PROBE_TEXT, 'utf8').digest('hex')}`;
   const readiness = { version: 'not_run', diagnostics: 'not_run', ingest: 'not_run', search: 'not_run', cleanup: 'not_run' };
+  if (!await persistProbeCleanup(stateStore, sourceId, generation)) {
+    return {
+      control_version: CONTROL_PROTOCOL_VERSION,
+      action: 'probe',
+      status: 'failed',
+      code: 'state_persist_failed',
+      readiness,
+      exit_code: CONTROL_EXIT_CODES.recoverable,
+    };
+  }
+  const primaryTimeoutMs = boundedProbeTimeout(dependencies.probeTimeoutMs, DEFAULT_PROBE_TIMEOUT_MS);
+  const cleanupTimeoutMs = boundedProbeTimeout(dependencies.probeCleanupTimeoutMs, DEFAULT_PROBE_CLEANUP_TIMEOUT_MS);
+  const primaryDeadline = Date.now() + primaryTimeoutMs;
+  const runPrimary = (operation) => {
+    const remaining = primaryDeadline - Date.now();
+    if (remaining < 1) return Promise.reject(new ControlError('probe_timeout'));
+    return withProbeTimeout(operation, remaining, dependencies.signal);
+  };
+  const runCleanup = (operation) => withProbeTimeout(operation, cleanupTimeoutMs, dependencies.signal);
   let primaryCode;
   let cleanupCode;
   try {
-    const version = await bodyOf(await client.version(dependencies.signal));
+    const version = await bodyOf(await runPrimary((signal) => client.version(signal)));
     if (!version || typeof version !== 'object' || version.api_version !== '1.0.0') throw new ControlError('version_mismatch');
     readiness.version = 'ok';
-    const diagnostics = await bodyOf(await client.diagnostics(dependencies.signal));
+    const diagnostics = await bodyOf(await runPrimary((signal) => client.diagnostics(signal)));
     const components = diagnostics?.components;
     const diagnosticsOk = diagnostics?.ok === true
       || (components && ['d1', 'migrations', 'vectorize', 'ai'].every((key) => components[key]?.ok === true));
     if (!diagnosticsOk) throw new ControlError('not_ready');
     readiness.diagnostics = 'ok';
-    await client.begin({
+    await runPrimary((signal) => client.begin({
       ...createBeginRequest({ sourceId, generation, relativePath: PROBE_RELATIVE_PATH, displayName: PROBE_RELATIVE_PATH, modifiedAt: '0', contentHash, expectedChunks: 1 }),
-      signal: dependencies.signal,
-    });
-    await client.ingest({ sourceId, generation, chunks: [{ ordinal: 0, text: PROBE_TEXT }], signal: dependencies.signal });
-    await client.commit({ sourceId, generation, signal: dependencies.signal });
+      signal,
+    }));
+    await runPrimary((signal) => client.ingest({ sourceId, generation, chunks: [{ ordinal: 0, text: PROBE_TEXT }], signal }));
+    await runPrimary((signal) => client.commit({ sourceId, generation, signal }));
     readiness.ingest = 'ok';
-    const search = await bodyOf(await client.search({ query: PROBE_QUERY, topK: 5, signal: dependencies.signal }));
+    const search = await bodyOf(await runPrimary((signal) => client.search({ query: PROBE_QUERY, topK: 5, signal })));
     const results = Array.isArray(search?.results) ? search.results : [];
     if (!results.some((result) => result?.sourceId === sourceId || result?.source_id === sourceId)) throw new ControlError('search_mismatch');
     readiness.search = 'ok';
@@ -381,7 +451,7 @@ async function probe(request, dependencies) {
   }
   try {
     if (typeof client.deleteSource !== 'function') throw new ControlError('remote_failed');
-    const cleanup = await client.deleteSource(dependencies.signal ? { sourceId, signal: dependencies.signal } : { sourceId });
+    const cleanup = await runCleanup((signal) => client.deleteSource({ sourceId, signal }));
     if (!acknowledged(cleanup)) throw new ControlError('remote_failed');
     readiness.cleanup = 'ok';
   } catch {
@@ -389,7 +459,10 @@ async function probe(request, dependencies) {
     readiness.cleanup = 'required';
   }
   if (cleanupCode) {
-    await persistProbeCleanup(stateStore, sourceId, generation);
+    return { control_version: CONTROL_PROTOCOL_VERSION, action: 'probe', status: 'cleanup_required', code: 'cleanup_required', cleanup_source_id: sourceId, ...(primaryCode ? { primary_code: primaryCode } : {}), readiness, exit_code: CONTROL_EXIT_CODES.recoverable };
+  }
+  if (!await removeProbeCleanup(stateStore, sourceId)) {
+    readiness.cleanup = 'required';
     return { control_version: CONTROL_PROTOCOL_VERSION, action: 'probe', status: 'cleanup_required', code: 'cleanup_required', cleanup_source_id: sourceId, ...(primaryCode ? { primary_code: primaryCode } : {}), readiness, exit_code: CONTROL_EXIT_CODES.recoverable };
   }
   if (primaryCode) return { control_version: CONTROL_PROTOCOL_VERSION, action: 'probe', status: 'failed', code: primaryCode, readiness, exit_code: CONTROL_EXIT_CODES.failed };

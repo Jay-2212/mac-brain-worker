@@ -292,6 +292,31 @@ describe('Core Worker routes', () => {
     expect(state.sources.get('source-123').active_generation).toBe(null);
   });
 
+  it('does not acknowledge source deletion while a cleanup batch remains', async () => {
+    const cleanup = Array.from({ length: 1001 }, (_, index) => {
+      const vectorId = index.toString(16).padStart(64, '0');
+      return [vectorId, {
+        vector_id: vectorId,
+        source_id: 'source-123',
+        generation: 'generation-a',
+        ordinal: index,
+        state: 'queued',
+        attempts: 0,
+        last_error: null,
+        created_at: `cleanup-${index.toString().padStart(4, '0')}`,
+      }];
+    });
+    const { env, state } = createEnv({ coreOptions: { cleanup } });
+    const pending = () => [...state.cleanup.values()].filter((row) => row.state === 'queued' || row.state === 'retry').length;
+    const first = await handleRequest(new Request('https://core.test/api/v1/sources/delete', authorizedInit({ sourceId: 'source-123' })), env);
+    expect(first.status).toBe(502);
+    expect(pending()).toBe(1);
+
+    const second = await handleRequest(new Request('https://core.test/api/v1/sources/delete', authorizedInit({ sourceId: 'source-123' })), env);
+    expect(second.status).toBe(200);
+    expect(pending()).toBe(0);
+  });
+
   it('requires explicit purge confirmation and follows prepare-delete-record-purge ordering', async () => {
     const { env, calls, state } = createEnv();
     await seedActiveSource(env);

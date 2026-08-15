@@ -63,6 +63,11 @@ Exit codes are stable: `0` success, `1` non-recoverable action failure, `2`
 partial/uncertain work or cleanup required, and `64` invalid JSON or control
 request. Probe cleanup failure is always `status: "cleanup_required"`,
 `code: "cleanup_required"`, and exit `2` so a later retry is possible.
+The opaque probe-cleanup record is persisted before any synthetic Core mutation;
+if that persistence fails, the probe stops without creating a synthetic source.
+The readiness path has a bounded primary deadline and a separate bounded cleanup
+attempt. A failed local removal of an acknowledged cleanup record leaves that
+record in state for an idempotent retry.
 
 ## Privacy and safety rules
 
@@ -79,3 +84,6 @@ request. Probe cleanup failure is always `status: "cleanup_required"`,
 - Core requires the exact `PURGE_CORE_DATA` confirmation on its data purge
   route and performs ordered remote-vector cleanup before D1 purge. Provider
   failures remain generic and idempotent retries are supported.
+- Source deletion returns a recoverable provider failure while any cleanup
+  queue remains, so local callers do not discard retry knowledge before all
+  Vectorize rows are drained.

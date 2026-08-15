@@ -170,4 +170,3 @@
 - [ ] **Step 4: Push `phase5e/meridian-hardening`, open a new draft PR targeting `main`, and wait for exact-head hosted CI.
 - [ ] **Step 5: Fix any CI failure through a reviewed focused change and re-run exact-head CI.
 - [ ] **Step 6: Freeze `MERIDIAN_PHASE5E_SHA` and write the concise consumer handoff containing the control contract and exact evidence.
-

@@ -224,6 +224,30 @@ describe('Meridian one-shot indexer runner', () => {
     expect((await state.read()).sources[derivedSourceId('scope-001', 'notes/hidden.md')]).toBeDefined();
   });
 
+  it('does not reconcile descendants hidden by a symlink replacement', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    const external = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root, external);
+    await mkdir(join(root, 'notes', 'sub'), { recursive: true });
+    await writeFile(join(root, 'notes', 'sub', 'hidden.md'), 'must remain');
+    const state = createMemoryStateStore();
+    await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }], client: fakeClient(), stateStore: state });
+
+    await rm(join(root, 'notes', 'sub'), { recursive: true, force: true });
+    await symlink(external, join(root, 'notes', 'sub'));
+    const client = fakeClient();
+    const result = await runOnce({
+      sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }],
+      client,
+      stateStore: state,
+    });
+
+    expect(result.counts.deleted).toBe(0);
+    expect(result.counts.reconciliation_skipped).toBe(1);
+    expect(client.calls).toEqual([]);
+    expect((await state.read()).sources[derivedSourceId('scope-001', 'notes/sub/hidden.md')]).toBeDefined();
+  });
+
   it('retains deletion state after a remote failure and retries idempotently', async () => {
     const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
     roots.push(root);

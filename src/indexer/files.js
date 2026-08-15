@@ -134,6 +134,7 @@ async function walk(rootPath, currentPath, fsImpl, output, scan, maxEntries, bou
     if (entry.isSymbolicLink()) {
       output.push(skip(childRelativePath, 'symlink_unsupported'));
       observe(scan, childRelativePath);
+      markUncertain(scan, 'symlink_unsupported');
     } else if (entry.isDirectory()) {
       await walk(rootPath, child, fsImpl, output, scan, maxEntries, bounded);
     } else if (entry.isFile()) {
@@ -142,6 +143,7 @@ async function walk(rootPath, currentPath, fsImpl, output, scan, maxEntries, bou
     } else {
       output.push(skip(childRelativePath, 'unsupported'));
       observe(scan, childRelativePath);
+      markUncertain(scan, 'unsupported');
     }
   }
 }
@@ -182,6 +184,7 @@ export async function discoverFiles({ rootPath, paths, fsImpl = DEFAULT_FS, maxE
     if (info.isSymbolicLink()) {
       output.push(skip(candidateRelativePath, 'symlink_unsupported'));
       observe(scan, candidateRelativePath);
+      markUncertain(scan, 'symlink_unsupported');
     } else if (info.isDirectory()) {
       await walk(root, candidate, fsImpl, output, scan, maxEntries, bounded);
     } else if (info.isFile()) {
@@ -190,6 +193,7 @@ export async function discoverFiles({ rootPath, paths, fsImpl = DEFAULT_FS, maxE
     } else {
       output.push(skip(candidateRelativePath, 'unsupported'));
       observe(scan, candidateRelativePath);
+      markUncertain(scan, 'unsupported');
     }
   }
   return attachScanMetadata(output, scan);

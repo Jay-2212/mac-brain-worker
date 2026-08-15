@@ -142,4 +142,3 @@ contract and hygiene checks, current npm audit output, a fresh Luna adversarial
 review, and—if the authenticated account and free-plan capabilities permit—a
 synthetic live staging provision/index/probe/delete/teardown journey. Live
 resource names are randomized and exact ownership is recorded without secrets.
-

@@ -182,7 +182,8 @@ describe('Meridian indexer local file layer', () => {
     });
     expect(files).toEqual([expect.objectContaining({ kind: 'skip', relativePath: 'entries/socket.data', skip: { code: 'unsupported' } })]);
     expect(files.scan.observedPaths).toContain('entries/socket.data');
-    expect(files.scan.complete).toBe(true);
+    expect(files.scan).toMatchObject({ complete: false, uncertain: true });
+    expect(files.scan.reasons).toContain('unsupported');
   });
 
   it('marks a symlink root identity as unverified', async () => {

@@ -267,7 +267,7 @@ function stateKey(sourceId) {
   return sourceId;
 }
 
-const UNCERTAIN_SCAN_CODES = new Set(['permission_denied', 'unavailable', 'read_failed', 'discovery_failed']);
+const UNCERTAIN_SCAN_CODES = new Set(['permission_denied', 'unavailable', 'read_failed', 'discovery_failed', 'symlink_unsupported']);
 
 function selectionContains(relativePath, selections) {
   return selections.some((selection) => relativePath === selection || relativePath.startsWith(`${selection}/`));

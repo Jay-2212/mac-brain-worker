@@ -107,6 +107,11 @@ async function drainCleanup(store, vectorize, limit = 1000) {
   return outcomes;
 }
 
+async function hasPendingCleanup(store) {
+  const rows = await callD1('query', () => store.listCleanupBatch(1));
+  return rows.length > 0;
+}
+
 function throwIfCleanupFailed(outcomes) {
   if (outcomes.some((outcome) => outcome.ok !== true)) {
     throw new CoreError('PROVIDER_ERROR', 'Provider operation failed.', 502);
@@ -229,8 +234,11 @@ export async function searchActive(store, ai, vectorize, input) {
 export async function deleteSourceData(store, vectorize, sourceId) {
   const identity = validateSourceIdentity({ sourceId, relativePath: 'source' });
   const deleted = await callD1('upsert', () => store.deleteSource(identity.sourceId));
-  const outcomes = await drainCleanup(store, vectorize);
+  const outcomes = await drainCleanup(store, vectorize, 1000);
   throwIfCleanupFailed(outcomes);
+  if (outcomes.length >= 1000 && await hasPendingCleanup(store)) {
+    throw new CoreError('PROVIDER_ERROR', 'Provider operation failed.', 502);
+  }
   return { ...deleted, cleaned: outcomes.length };
 }
 
