@@ -2,13 +2,14 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { createCandidate } from '../provisioning/contract.js';
+import { canonicalJson, createCandidate, sha256Text } from '../provisioning/contract.js';
 import {
   createLedger,
   loadLedger,
   persistLedger,
   recordMutation,
   updateLedger,
+  verifyLedgerIntegrity,
 } from '../provisioning/ledger.js';
 import { withGeneratedBearerSecret, writeEphemeralSecretsFile } from '../provisioning/secrets.js';
 import { TEST_VERSION_ID } from './worker-version-ids.js';
@@ -39,6 +40,12 @@ const MANIFEST = {
 
 const ACCOUNT = { profile: 'meridian', accountId: 'a'.repeat(32) };
 const INVENTORY = { worker: null, d1: [], vectorize: [] };
+
+function resignLedger(ledger) {
+  const unsigned = structuredClone(ledger);
+  delete unsigned.integrityDigest;
+  return { ...unsigned, integrityDigest: sha256Text(canonicalJson(unsigned)) };
+}
 
 describe('nonsecret transaction ledger', () => {
   it('creates the complete resumable transaction shape', () => {
@@ -84,15 +91,20 @@ describe('nonsecret transaction ledger', () => {
       providerId: 'd1-meridian-d1-tx-ledger-create-intent',
     };
     const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY, now: '2026-08-14T12:00:00.000Z' });
-    const ownedLedger = updateLedger(ledger, {
+    const invalidLedger = resignLedger({
+      ...ledger,
+      updatedAt: '2026-08-14T12:00:02.000Z',
       created: { ...ledger.created, d1: { kind: 'd1', ...names, createdByTransaction: true } },
-    }, '2026-08-14T12:00:01.000Z');
+      mutations: [{
+        operation: 'create-d1',
+        status: 'succeeded',
+        classification: 'create_succeeded',
+        resource: { kind: 'd1', ...names, createdByTransaction: true },
+        recordedAt: '2026-08-14T12:00:02.000Z',
+      }],
+    });
 
-    expect(() => recordMutation(ownedLedger, {
-      operation: 'create-d1',
-      status: 'succeeded',
-      resource: { kind: 'd1', ...names, createdByTransaction: true },
-    }, '2026-08-14T12:00:02.000Z')).toThrow(/intent|preceding/i);
+    expect(() => verifyLedgerIntegrity(invalidLedger)).toThrow(/intent|preceding/i);
   });
 
   it('rejects a successful create marker without matching durable ledger ownership', () => {
@@ -105,7 +117,7 @@ describe('nonsecret transaction ledger', () => {
     const intentLedger = recordMutation(ledger, {
       operation: 'create-d1',
       status: 'started',
-      resource: { name: names.name },
+      resource: { kind: 'd1', name: names.name },
     }, '2026-08-14T12:00:01.000Z');
 
     expect(() => recordMutation(intentLedger, {
@@ -125,11 +137,14 @@ describe('nonsecret transaction ledger', () => {
     const intentLedger = recordMutation(ledger, {
       operation: 'create-d1',
       status: 'started',
-      resource: { name: names.name },
+      resource: { kind: 'd1', name: names.name },
     }, '2026-08-14T12:00:01.000Z');
-    const ownedLedger = updateLedger(intentLedger, {
-      created: { ...intentLedger.created, d1: { kind: 'd1', ...names, createdByTransaction: true } },
-    }, '2026-08-14T12:00:01.500Z');
+    const owned = { kind: 'd1', ...names, createdByTransaction: true };
+    const ownedLedger = resignLedger({
+      ...intentLedger,
+      updatedAt: '2026-08-14T12:00:01.500Z',
+      created: { ...intentLedger.created, d1: owned },
+    });
 
     expect(() => recordMutation(ownedLedger, {
       operation: 'create-d1',
@@ -151,13 +166,29 @@ describe('nonsecret transaction ledger', () => {
       created: { ...ledger.created, worker },
     })).toThrow(/durable|provider identity/i);
 
-    const durable = updateLedger(ledger, {
-      created: {
-        ...ledger.created,
-        worker: { ...worker, providerId: 'b'.repeat(32) },
-      },
+    const durable = { ...worker, providerId: 'b'.repeat(32) };
+    const validLedger = resignLedger({
+      ...ledger,
+      updatedAt: '2026-08-14T12:00:02.000Z',
+      created: { ...ledger.created, worker: durable },
+      mutations: [
+        {
+          operation: 'create-worker',
+          status: 'started',
+          classification: 'create_intent',
+          resource: { kind: 'worker', name: worker.name },
+          recordedAt: '2026-08-14T12:00:01.000Z',
+        },
+        {
+          operation: 'create-worker',
+          status: 'succeeded',
+          classification: 'create_succeeded',
+          resource: durable,
+          recordedAt: '2026-08-14T12:00:02.000Z',
+        },
+      ],
     });
-    expect(durable.created.worker.providerId).toBe('b'.repeat(32));
+    expect(verifyLedgerIntegrity(validLedger)).toBe(true);
   });
 
   it('requires durable Worker IDs from storage locations and bounds rollback identities', () => {
@@ -172,7 +203,7 @@ describe('nonsecret transaction ledger', () => {
       operation: 'create-worker',
       status: 'succeeded',
       resource: { name: workerName, providerId: workerName },
-    })).toThrow(/durable|provider identity/i);
+    })).toThrow(/durable|provider identity|kind/i);
 
     expect(() => recordMutation(ledger, {
       operation: 'create-d1',
@@ -210,6 +241,136 @@ describe('nonsecret transaction ledger', () => {
     expect(() => updateLedger(ledger, {
       transactionId: 'tx-ledger-rebound',
     })).toThrow(/immutable|context|identity/i);
+  });
+
+  it('rejects signed create ownership without a matching successful mutation', () => {
+    const ledger = createLedger({ transactionId: 'tx-ledger-orphan-created', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY });
+    const invalidLedger = resignLedger({
+      ...ledger,
+      created: {
+        ...ledger.created,
+        d1: { kind: 'd1', name: 'meridian-d1-orphan-created', providerId: 'orphan-d1', createdByTransaction: true },
+      },
+    });
+
+    expect(() => verifyLedgerIntegrity(invalidLedger)).toThrow(/successful|provenance|created/i);
+  });
+
+  it('rejects a successful create linked to an intent with a different expected name', () => {
+    const ledger = createLedger({ transactionId: 'tx-ledger-intent-name', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY });
+    const owned = { kind: 'd1', name: 'meridian-d1-actual', providerId: 'd1-actual', createdByTransaction: true };
+    const invalidLedger = resignLedger({
+      ...ledger,
+      created: { ...ledger.created, d1: owned },
+      mutations: [
+        {
+          operation: 'create-d1',
+          status: 'started',
+          classification: 'create_intent',
+          resource: { kind: 'd1', name: 'meridian-d1-expected' },
+          recordedAt: '2026-08-14T12:00:01.000Z',
+        },
+        {
+          operation: 'create-d1',
+          status: 'succeeded',
+          classification: 'create_succeeded',
+          resource: owned,
+          recordedAt: '2026-08-14T12:00:02.000Z',
+        },
+      ],
+      updatedAt: '2026-08-14T12:00:02.000Z',
+    });
+
+    expect(() => verifyLedgerIntegrity(invalidLedger)).toThrow(/intent|name|match/i);
+  });
+
+  it('rejects a successful Vectorize create linked to different immutable attributes', () => {
+    const ledger = createLedger({ transactionId: 'tx-ledger-intent-attributes', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY });
+    const owned = {
+      kind: 'vectorize',
+      name: 'meridian-index-actual',
+      providerId: 'meridian-index-actual',
+      dimensions: 768,
+      metric: 'cosine',
+      createdByTransaction: true,
+    };
+    const invalidLedger = resignLedger({
+      ...ledger,
+      created: { ...ledger.created, vectorize: owned },
+      mutations: [
+        {
+          operation: 'create-vectorize',
+          status: 'started',
+          classification: 'create_intent',
+          resource: { kind: 'vectorize', name: owned.name, dimensions: 384, metric: 'cosine' },
+          recordedAt: '2026-08-14T12:00:01.000Z',
+        },
+        {
+          operation: 'create-vectorize',
+          status: 'succeeded',
+          classification: 'create_succeeded',
+          resource: owned,
+          recordedAt: '2026-08-14T12:00:02.000Z',
+        },
+      ],
+      updatedAt: '2026-08-14T12:00:02.000Z',
+    });
+
+    expect(() => verifyLedgerIntegrity(invalidLedger)).toThrow(/intent|dimension|attribute|match/i);
+  });
+
+  it('validates signed transaction and complete manifest schemas', () => {
+    const ledger = createLedger({ transactionId: 'tx-ledger-schema', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY });
+    const invalidTransaction = resignLedger({ ...ledger, transactionId: 'invalid transaction id' });
+    const invalidManifest = resignLedger({
+      ...ledger,
+      manifest: { ...MANIFEST, worker: { ...MANIFEST.worker, unexpected: 'field' } },
+    });
+
+    expect(() => verifyLedgerIntegrity(invalidTransaction)).toThrow(/transaction/i);
+    expect(() => verifyLedgerIntegrity(invalidManifest)).toThrow(/manifest|unexpected/i);
+  });
+
+  it('rejects manifest and pre-existing context rebinding while allowing state updates', () => {
+    const ledger = createLedger({ transactionId: 'tx-ledger-context', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY });
+    const stateUpdate = updateLedger(ledger, { state: 'provisioning' });
+
+    expect(stateUpdate.state).toBe('provisioning');
+    expect(() => updateLedger(ledger, {
+      manifest: { ...MANIFEST, releaseVersion: '5A.2.0' },
+    })).toThrow(/immutable|context|manifest/i);
+    expect(() => updateLedger(ledger, {
+      preExisting: { ...ledger.preExisting, d1: [{ kind: 'd1', name: 'rebound-db', providerId: 'rebound-id' }] },
+    })).toThrow(/immutable|context|pre.?existing/i);
+  });
+
+  it.each(['startedAt', 'updatedAt'])('rejects an invalid %s timestamp in a signed ledger', (field) => {
+    const ledger = createLedger({ transactionId: `tx-ledger-${field}`, manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY });
+    const invalidLedger = resignLedger({ ...ledger, [field]: 'not-an-iso-timestamp' });
+
+    expect(() => verifyLedgerIntegrity(invalidLedger)).toThrow(/timestamp|ISO|date/i);
+  });
+
+  it('caps mutation and rollback history collections', () => {
+    const ledger = createLedger({ transactionId: 'tx-ledger-caps', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY });
+    const tooManyMutations = resignLedger({
+      ...ledger,
+      mutations: Array.from({ length: 129 }, (_, index) => ({
+        operation: `diagnostic-${index}`,
+        status: 'started',
+        recordedAt: '2026-08-14T12:00:01.000Z',
+      })),
+    });
+    const tooManyRollbackActions = resignLedger({
+      ...ledger,
+      rollback: {
+        state: 'running',
+        actions: Array.from({ length: 65 }, () => ({ resource: 'd1', state: 'blocked' })),
+      },
+    });
+
+    expect(() => verifyLedgerIntegrity(tooManyMutations)).toThrow(/mutation|limit|bounded/i);
+    expect(() => verifyLedgerIntegrity(tooManyRollbackActions)).toThrow(/rollback|limit|bounded/i);
   });
 
   it('persists atomically with private file permissions and rejects secret material', async () => {

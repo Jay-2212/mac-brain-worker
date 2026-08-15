@@ -62,7 +62,7 @@ function clone(value) {
 function resignLedger(ledger) {
   const unsigned = clone(ledger);
   delete unsigned.integrityDigest;
-  return { ...unsigned, integrityDigest: `sha256:${sha256Text(canonicalJson(unsigned))}` };
+  return { ...unsigned, integrityDigest: sha256Text(canonicalJson(unsigned)) };
 }
 
 class FakeProvider {
@@ -328,6 +328,36 @@ function options(provider, store, transactionId = 'tx-provision-001', extra = {}
     clock: () => '2026-08-14T12:00:00.000Z',
     ...extra,
   };
+}
+
+function signedCreateLedger(ledger, kind, resource, recordedAt = '2026-08-14T12:00:02.000Z') {
+  const intent = {
+    kind,
+    name: resource.name,
+    ...(kind === 'vectorize' ? { dimensions: resource.dimensions, metric: resource.metric } : {}),
+  };
+  return resignLedger({
+    ...ledger,
+    created: { ...ledger.created, [kind]: clone(resource) },
+    mutations: [
+      ...ledger.mutations,
+      {
+        operation: `create-${kind}`,
+        status: 'started',
+        classification: 'create_intent',
+        resource: intent,
+        recordedAt: '2026-08-14T12:00:01.000Z',
+      },
+      {
+        operation: `create-${kind}`,
+        status: 'succeeded',
+        classification: 'create_succeeded',
+        resource: clone(resource),
+        recordedAt,
+      },
+    ],
+    updatedAt: recordedAt,
+  });
 }
 
 describe('transactional provisioning', () => {
@@ -599,6 +629,39 @@ describe('transactional provisioning', () => {
     });
 
     await expect(provision(options(provider, store, transactionId, { ledger: invalidLedger }))).rejects.toMatchObject({ code: 'ledger_integrity_invalid' });
+    expect(provider.calls).toEqual([]);
+  });
+
+  it('rejects a signed exact provider resource without durable create provenance before resume work', async () => {
+    const transactionId = 'tx-orphan-exact-resource';
+    const names = materializeResourceNames(MANIFEST, transactionId);
+    const provider = new FakeProvider();
+    const store = memoryStore();
+    const orphan = { kind: 'd1', name: names.d1.name, providerId: `d1-${names.d1.name}` };
+    provider.resources.d1.push(orphan);
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+    const invalidLedger = resignLedger({
+      ...ledger,
+      created: { ...ledger.created, d1: { ...orphan, createdByTransaction: true } },
+    });
+
+    await expect(provision(options(provider, store, transactionId, { ledger: invalidLedger }))).rejects.toMatchObject({ code: 'ledger_integrity_invalid' });
+    expect(provider.calls).toEqual([]);
+  });
+
+  it('rejects invalid signed transaction and manifest state before provider work', async () => {
+    const transactionId = 'tx-invalid-signed-context';
+    const provider = new FakeProvider();
+    const store = memoryStore();
+    const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
+    const invalidTransaction = resignLedger({ ...ledger, transactionId: 'invalid transaction id' });
+    const invalidManifest = resignLedger({
+      ...ledger,
+      manifest: { ...MANIFEST, worker: { ...MANIFEST.worker, unexpected: 'field' } },
+    });
+
+    await expect(provision(options(provider, store, invalidTransaction.transactionId, { ledger: invalidTransaction }))).rejects.toMatchObject({ code: 'ledger_integrity_invalid' });
+    await expect(provision(options(provider, store, transactionId, { ledger: invalidManifest }))).rejects.toMatchObject({ code: 'ledger_integrity_invalid' });
     expect(provider.calls).toEqual([]);
   });
 
@@ -894,9 +957,7 @@ describe('ownership-safe rollback', () => {
     const names = materializeResourceNames(MANIFEST, transactionId);
     const provider = new FakeProvider({ preExisting: { d1: [{ kind: 'd1', name: names.d1.name, providerId: 'different-id' }] } });
     const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [{ kind: 'd1', name: names.d1.name, providerId: 'different-id' }], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
-    const ownedLedger = updateLedger(ledger, { created: { ...ledger.created, d1: { kind: 'd1', name: names.d1.name, providerId: 'owned-id', createdByTransaction: true } } }, '2026-08-14T12:00:01.000Z');
-    const intentLedger = recordMutation(ownedLedger, { operation: 'create-d1', status: 'started', resource: { name: names.d1.name } }, '2026-08-14T12:00:01.500Z');
-    const recordedLedger = recordMutation(intentLedger, { operation: 'create-d1', status: 'succeeded', resource: { kind: 'd1', name: names.d1.name, providerId: 'owned-id', createdByTransaction: true } }, '2026-08-14T12:00:02.000Z');
+    const recordedLedger = signedCreateLedger(ledger, 'd1', { kind: 'd1', name: names.d1.name, providerId: 'owned-id', createdByTransaction: true });
     const store = memoryStore();
 
     const result = await rollback({ ledger: recordedLedger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
@@ -911,7 +972,7 @@ describe('ownership-safe rollback', () => {
     const preExisting = { kind: 'd1', name: names.d1.name, providerId: 'pre-existing-id' };
     const provider = new FakeProvider({ preExisting: { d1: [preExisting] } });
     const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [preExisting], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
-    const ownedLedger = updateLedger(ledger, { created: { ...ledger.created, d1: { ...preExisting, createdByTransaction: true } } }, '2026-08-14T12:00:01.000Z');
+    const ownedLedger = signedCreateLedger(ledger, 'd1', { ...preExisting, createdByTransaction: true });
     const store = memoryStore();
 
     const result = await rollback({ ledger: ownedLedger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
@@ -927,12 +988,9 @@ describe('ownership-safe rollback', () => {
     const owned = { kind: 'd1', name: names.d1.name, providerId: 'owned-id' };
     provider.resources.d1.push(owned);
     const ledger = createLedger({ transactionId, manifest: MANIFEST, account: ACCOUNT, inventory: { worker: null, d1: [], vectorize: [] }, now: '2026-08-14T12:00:00.000Z' });
-    const ownedLedger = updateLedger(ledger, { created: { ...ledger.created, d1: { ...owned, createdByTransaction: true } } }, '2026-08-14T12:00:01.000Z');
-    const store = memoryStore();
-
-    const result = await rollback({ ledger: ownedLedger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
-    expect(result.rollback.state).toBe('blocked');
-    expect(result.rollback.actions).toEqual([expect.objectContaining({ resource: 'd1', state: 'ownership_unproven' })]);
+    expect(() => updateLedger(ledger, {
+      created: { ...ledger.created, d1: { ...owned, createdByTransaction: true } },
+    })).toThrow(/successful|provenance|created/i);
     expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'delete-d1')).toBe(false);
   });
 

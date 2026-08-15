@@ -151,3 +151,57 @@ Live provider behavior and account-specific retry/absence responses remain
 unverified because this round intentionally used local fakes only. The
 classification relies on Task 1 preserving the provider error `retryable`
 flag; non-retryable provider HTTP errors remain ordinary provider failures.
+
+## Fix round 2
+
+The fresh re-review findings are addressed with a bounded ledger/provisioner
+repair. No live Wrangler, Cloudflare, or other provider call was made.
+
+### Fixes
+
+1. Ledger create provenance is now closed in both directions. Every non-null
+   `created[kind]` record requires an exactly matching successful create
+   mutation and `createdByTransaction: true`; every successful create requires
+   a preceding same-kind intent whose expected name and immutable Vectorize
+   attributes match the success resource. The normal ownership and success
+   records are persisted in one signed ledger transition.
+2. Resume and collision checks explicitly require durable successful-create
+   provenance before exact provider-ID reads or reuse, so an exact provider
+   resource cannot be adopted from orphan signed state.
+3. Ledger shape validation now validates `transactionId` and the complete
+   release manifest before resume/provider work, validates bounded ISO
+   timestamps, and caps mutation/rollback history at safe limits.
+4. `updateLedger` rejects rebinding of the manifest and pre-existing snapshot
+   in addition to transaction/account context while preserving ordinary state
+   updates. Regression fixtures now use valid intent/success provenance for
+   rollback behavior or assert ledger validation rejection for orphan state.
+
+### Files
+
+- `provisioning/ledger.js`
+- `provisioning/provisioner.js`
+- `test/provisioner.test.js`
+- `test/provisioning-ledger.test.js`
+
+Task 1 provider interfaces and existing retryable-create, exact-absence,
+account-immutability, and rollback behavior were preserved. No live provider
+state was read or mutated.
+
+### Verification
+
+```text
+npm test -- test/provisioner.test.js test/provisioning-ledger.test.js test/wrangler-provider.test.js
+3 files passed, 116 tests passed
+
+npm test
+26 files passed, 351 tests passed
+
+npm run typecheck
+exit 0
+
+node --check provisioning/ledger.js && node --check provisioning/provisioner.js
+exit 0
+
+git diff --check
+exit 0
+```

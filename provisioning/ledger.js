@@ -49,6 +49,9 @@ const SAFE_RELATIVE_PATH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,191}$/;
 const SAFE_PROVIDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const WORKER_PROVIDER_ID_PATTERN = /^[0-9a-f]{32}$/i;
 const MUTATION_CLASSIFICATION_PATTERN = /^[a-z][a-z0-9_.:-]{0,63}$/i;
+const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const MAX_MUTATIONS = 128;
+const MAX_ROLLBACK_ACTIONS = 64;
 
 function clone(value) {
   return structuredClone(value);
@@ -87,6 +90,16 @@ function assertOnlyKeys(value, allowed, field) {
 
 function assertSafeText(value, field) {
   if (typeof value !== 'string' || !SAFE_TEXT_PATTERN.test(value)) throw new Error(`${field} is not bounded safe text`);
+}
+
+function assertBoundedIsoTimestamp(value, field) {
+  if (typeof value !== 'string' || value.length !== 24 || !ISO_TIMESTAMP_PATTERN.test(value)) {
+    throw new Error(`${field} is not a bounded ISO timestamp`);
+  }
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed) || new Date(parsed).toISOString() !== value) {
+    throw new Error(`${field} is not a bounded ISO timestamp`);
+  }
 }
 
 function assertSafeRelativePath(value, field) {
@@ -146,22 +159,52 @@ function assertMutationShape(mutation, field = 'mutation') {
   if (createKind && mutation.status === 'succeeded' && (!mutation.resource || typeof mutation.resource !== 'object' || Array.isArray(mutation.resource))) {
     throw new Error(`${field}.resource is required for a successful create`);
   }
+  if (createKind && mutation.status === 'succeeded' && mutation.resource.kind !== createKind) {
+    throw new Error(`${field}.resource.kind must match ${createKind}`);
+  }
+  if (createKind && mutation.status === 'succeeded' && mutation.resource.createdByTransaction !== true) {
+    throw new Error(`${field}.resource must be transaction-owned`);
+  }
   assertResourceShape(mutation.resource, `${field}.resource`, {
     requireProviderId: Boolean(createKind && mutation.status === 'succeeded'),
     requireDurableWorkerId: createKind === 'worker' && mutation.status === 'succeeded',
   });
   if (mutation.reason !== undefined) assertSafeText(mutation.reason, `${field}.reason`);
-  if (mutation.recordedAt !== undefined) assertSafeText(mutation.recordedAt, `${field}.recordedAt`);
+  if (mutation.recordedAt !== undefined) assertBoundedIsoTimestamp(mutation.recordedAt, `${field}.recordedAt`);
+}
+
+function createIntentMatchesSuccess(intent, success, kind) {
+  if (!intent || typeof intent !== 'object' || intent.kind !== kind || success?.kind !== kind || intent.name !== success.name) return false;
+  for (const key of ['providerId', 'dimensions', 'metric']) {
+    if (intent[key] !== undefined && intent[key] !== success[key]) return false;
+  }
+  if (kind === 'vectorize' && (intent.dimensions !== success.dimensions || intent.metric !== success.metric)) return false;
+  return true;
 }
 
 function assertCreateMutationInvariants(ledger) {
   for (const kind of ['worker', 'd1', 'vectorize']) {
     const operation = `create-${kind}`;
+    const owned = ledger.created[kind];
+    if (owned !== null && owned !== undefined) {
+      if (owned.kind !== kind || owned.createdByTransaction !== true || typeof owned.providerId !== 'string') {
+        throw new Error(`ledger.created.${kind} has no durable transaction ownership`);
+      }
+      const hasSuccess = ledger.mutations.some((mutation) => (
+        mutation.operation === operation
+        && mutation.status === 'succeeded'
+        && canonicalJson(mutation.resource) === canonicalJson(owned)
+      ));
+      if (!hasSuccess) throw new Error(`ledger.created.${kind} has no matching successful create mutation`);
+    }
     ledger.mutations.forEach((mutation, index) => {
       if (mutation.operation !== operation || mutation.status !== 'succeeded') return;
-      const hasIntent = ledger.mutations.slice(0, index).some((candidate) => candidate.operation === operation && candidate.status === 'started');
-      if (!hasIntent) throw new Error(`ledger.mutations[${index}] successful create has no preceding durable intent`);
-      const owned = ledger.created[kind];
+      const hasIntent = ledger.mutations.slice(0, index).some((candidate) => (
+        candidate.operation === operation
+        && candidate.status === 'started'
+        && createIntentMatchesSuccess(candidate.resource, mutation.resource, kind)
+      ));
+      if (!hasIntent) throw new Error(`ledger.mutations[${index}] successful create has no preceding matching durable intent`);
       if (!owned || owned.createdByTransaction !== true || typeof owned.providerId !== 'string') {
         throw new Error(`ledger.mutations[${index}] successful create has no durable ledger ownership`);
       }
@@ -237,6 +280,10 @@ function assertLedgerShape(ledger) {
   assertOnlyKeys(ledger, LEDGER_KEYS, 'ledger');
   if (typeof ledger.ledgerVersion !== 'number' || ledger.ledgerVersion !== LEDGER_VERSION) throw new Error(`ledgerVersion must be ${LEDGER_VERSION}`);
   if (typeof ledger.state !== 'string' || !LEDGER_STATES.has(ledger.state)) throw new Error('ledger.state is invalid');
+  validateTransactionId(ledger.transactionId);
+  validateReleaseManifest(ledger.manifest);
+  assertBoundedIsoTimestamp(ledger.startedAt, 'ledger.startedAt');
+  assertBoundedIsoTimestamp(ledger.updatedAt, 'ledger.updatedAt');
   for (const key of ['account', 'preExisting', 'created']) {
     if (!ledger[key] || typeof ledger[key] !== 'object' || Array.isArray(ledger[key])) throw new Error(`ledger.${key} is invalid`);
   }
@@ -253,6 +300,7 @@ function assertLedgerShape(ledger) {
     assertResourceShape(ledger.created[kind], `ledger.created.${kind}`, { requireProviderId: true });
   }
   if (!Array.isArray(ledger.mutations)) throw new Error('ledger.mutations must be an array');
+  if (ledger.mutations.length > MAX_MUTATIONS) throw new Error(`ledger.mutations exceeds safe limit of ${MAX_MUTATIONS}`);
   ledger.mutations.forEach((mutation, index) => assertMutationShape(mutation, `ledger.mutations[${index}]`));
   assertCreateMutationInvariants(ledger);
   if (ledger.deployment !== null) {
@@ -276,6 +324,7 @@ function assertLedgerShape(ledger) {
   }
   assertOnlyKeys(ledger.rollback, new Set(['state', 'actions']), 'ledger.rollback');
   if (!ROLLBACK_STATES.has(ledger.rollback.state) || !Array.isArray(ledger.rollback.actions)) throw new Error('ledger.rollback is invalid');
+  if (ledger.rollback.actions.length > MAX_ROLLBACK_ACTIONS) throw new Error(`ledger.rollback.actions exceeds safe limit of ${MAX_ROLLBACK_ACTIONS}`);
   ledger.rollback.actions.forEach((action, index) => {
     assertOnlyKeys(action, ROLLBACK_ACTION_KEYS, `ledger.rollback.actions[${index}]`);
     assertSafeText(action.resource, `ledger.rollback.actions[${index}].resource`);
@@ -376,7 +425,11 @@ export function updateLedger(ledger, patch, now = new Date()) {
     && typeof next.account.accountId === 'string'
     && typeof ledger.account.accountId === 'string'
     && next.account.accountId.toLowerCase() === ledger.account.accountId.toLowerCase();
-  if (!sameTransaction || !sameAccount) throw new Error('ledger transaction identity and account context are immutable');
+  const sameManifest = canonicalJson(next.manifest) === canonicalJson(ledger.manifest);
+  const samePreExisting = canonicalJson(next.preExisting) === canonicalJson(ledger.preExisting);
+  if (!sameTransaction || !sameAccount || !sameManifest || !samePreExisting) {
+    throw new Error('ledger transaction identity, account context, manifest, and pre-existing snapshot are immutable');
+  }
   const signed = withIntegrity(next);
   assertLedgerShape(signed);
   assertNonsecret(signed);

@@ -65,8 +65,18 @@ function pendingMutation(ledger, operation) {
 
 function hasSucceededCreation(ledger, kind, resource) {
   return ledger.mutations.some((mutation) => (
-    mutation.operation === `create-${kind}` && mutation.status === 'succeeded' && resourceMatches(mutation.resource, resource)
+    mutation.operation === `create-${kind}`
+    && mutation.status === 'succeeded'
+    && canonicalJson(mutation.resource) === canonicalJson(resource)
   ));
+}
+
+function createIntentResource(kind, resource) {
+  return {
+    kind,
+    name: resource.name,
+    ...(kind === 'vectorize' ? { dimensions: resource.dimensions, metric: resource.metric } : {}),
+  };
 }
 
 function capabilityAvailable(capabilities, key) {
@@ -266,6 +276,9 @@ async function checkCollisions({ inventory, plan, ledger, provider, configPath }
       : findNamed(inventory[kind], expected.name);
     const recorded = ledger.created[kind];
     if (recorded) {
+      if (recorded.createdByTransaction !== true || !hasSucceededCreation(ledger, kind, recorded)) {
+        throw new ProvisioningError('uncertain_resource_ownership', `resume-${kind}`);
+      }
       await verifyRecordedResource({ provider, kind, resource: recorded, configPath });
       continue;
     }
@@ -276,14 +289,19 @@ async function checkCollisions({ inventory, plan, ledger, provider, configPath }
 
 async function createResource({ kind, ledger, plan, inventory, provider, store, clock, operation, create }) {
   const recorded = ledger.created[kind];
-  if (recorded) return { ledger, resource: recorded };
+  if (recorded) {
+    if (recorded.createdByTransaction !== true || !hasSucceededCreation(ledger, kind, recorded)) {
+      throw new ProvisioningError('uncertain_resource_ownership', `resume-${kind}`);
+    }
+    return { ledger, resource: recorded };
+  }
   if (pendingCreateIntent(ledger, kind)) throw new ProvisioningError('uncertain_resource_ownership', `resume-${kind}`);
   const existing = kind === 'worker'
     ? inventory.worker?.name === plan[kind].name ? inventory.worker : null
     : findNamed(inventory[kind], plan[kind].name);
   if (existing) throw new ProvisioningError('resource_name_collision', `inventory-${kind}`);
 
-  let next = setMutation(ledger, `create-${kind}`, 'started', { name: plan[kind].name }, clock);
+  let next = setMutation(ledger, `create-${kind}`, 'started', createIntentResource(kind, plan[kind]), clock);
   next = updateLedger(next, { state: 'provisioning' }, now(clock));
   await save(store, next);
   let resource;
@@ -327,8 +345,17 @@ async function createResource({ kind, ledger, plan, inventory, provider, store, 
     throw new ProvisioningError('provider_identity_invalid', operation);
   }
   const owned = { ...clone(resource), createdByTransaction: true };
-  next = updateLedger(next, { created: { ...next.created, [kind]: owned } }, now(clock));
-  next = setMutation(next, `create-${kind}`, 'succeeded', owned, clock);
+  const successRecordedAt = now(clock);
+  next = updateLedger(next, {
+    created: { ...next.created, [kind]: owned },
+    mutations: [...next.mutations, {
+      operation: `create-${kind}`,
+      status: 'succeeded',
+      classification: 'create_succeeded',
+      resource: clone(owned),
+      recordedAt: successRecordedAt,
+    }],
+  }, successRecordedAt);
   await save(store, next);
   return { ledger: next, resource: owned };
 }
