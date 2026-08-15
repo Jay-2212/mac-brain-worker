@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import {
@@ -40,6 +41,18 @@ const MANIFEST = {
 };
 
 const ACCOUNT_ID = 'a'.repeat(32);
+const WORKER_ID = 'b'.repeat(32);
+const D1_ID = '12345678-1234-4234-8234-123456789abc';
+
+function cloudflareResponse(result, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    async json() {
+      return { errors: [], messages: [], result, success: true };
+    },
+  };
+}
 
 describe('candidate Wrangler config', () => {
   it('materializes distinct legal names from one transaction ID', () => {
@@ -127,6 +140,142 @@ describe('Wrangler provider adapter', () => {
     const vectorizeCall = calls.find(({ args }) => args[0] === 'vectorize' && args[1] === 'create');
     expect(d1Call.args).toEqual(expect.arrayContaining(['--update-config=false', '--use-remote=false', '--profile', 'meridian']));
     expect(vectorizeCall.args).toEqual(expect.arrayContaining(['--json', '--update-config=false', '--use-remote=false', '--profile', 'meridian']));
+  });
+
+  it('creates a Worker through the account API and verifies its durable provider ID', async () => {
+    const { calls, runner } = makeRunner();
+    const apiCalls = [];
+    const provider = createWranglerProvider({
+      runner,
+      profile: 'meridian',
+      authDirectory: '/Users/jay/Documents/meridian',
+      expectedAccountId: ACCOUNT_ID,
+      tokenProvider: async () => randomUUID(),
+      fetchImpl: async (url, init) => {
+        apiCalls.push({ url: String(url), init });
+        return apiCalls.length === 1
+          ? cloudflareResponse({ id: WORKER_ID, name: 'meridian-core-tx-001' })
+          : cloudflareResponse({ id: WORKER_ID, name: 'meridian-core-tx-001' });
+      },
+    });
+
+    await expect(provider.reserveWorker({ workerName: 'meridian-core-tx-001', transactionId: 'tx-001' })).resolves.toEqual({
+      kind: 'worker',
+      name: 'meridian-core-tx-001',
+      providerId: WORKER_ID,
+    });
+    expect(apiCalls.map(({ url }) => url)).toEqual([
+      `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/workers/workers`,
+      `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/workers/workers/${WORKER_ID}`,
+    ]);
+    expect(apiCalls[0].init.method).toBe('POST');
+    expect(apiCalls[0].init.body).toBe(JSON.stringify({ name: 'meridian-core-tx-001' }));
+    expect(apiCalls[1].init.method).toBe('GET');
+    expect(calls.some(({ args }) => args[0] === 'd1' && args[1] === 'create')).toBe(false);
+  });
+
+  it('does not adopt an ambiguous Worker create response', async () => {
+    const { runner } = makeRunner();
+    const apiCalls = [];
+    const provider = createWranglerProvider({
+      runner,
+      profile: 'meridian',
+      authDirectory: '/Users/jay/Documents/meridian',
+      expectedAccountId: ACCOUNT_ID,
+      tokenProvider: async () => randomUUID(),
+      fetchImpl: async (url, init) => {
+        apiCalls.push({ url: String(url), init });
+        return cloudflareResponse({ name: 'meridian-core-tx-001' });
+      },
+    });
+
+    await expect(provider.reserveWorker({ workerName: 'meridian-core-tx-001' })).rejects.toMatchObject({ name: 'ProviderCommandError' });
+    expect(apiCalls).toHaveLength(1);
+  });
+
+  it('re-reads exact identities before deleting Worker, D1, and Vectorize resources', async () => {
+    const { runner } = makeRunner();
+    const apiCalls = [];
+    const provider = createWranglerProvider({
+      runner,
+      profile: 'meridian',
+      authDirectory: '/Users/jay/Documents/meridian',
+      expectedAccountId: ACCOUNT_ID,
+      tokenProvider: async () => randomUUID(),
+      fetchImpl: async (url, init) => {
+        apiCalls.push({ url: String(url), init });
+        if (init.method === 'GET' && String(url).includes('/workers/')) return cloudflareResponse({ id: WORKER_ID, name: 'meridian-core-tx-001' });
+        if (init.method === 'GET' && String(url).includes('/d1/')) return cloudflareResponse({ uuid: D1_ID, name: 'meridian-d1-tx-001' });
+        if (init.method === 'GET' && String(url).includes('/vectorize/')) return cloudflareResponse({ name: 'meridian-index-tx-001', config: { dimensions: 768, metric: 'cosine' } });
+        return cloudflareResponse({});
+      },
+    });
+
+    await provider.deleteWorkerByProviderId({ name: 'meridian-core-tx-001', providerId: WORKER_ID });
+    await provider.deleteD1ByProviderId({ name: 'meridian-d1-tx-001', providerId: D1_ID });
+    await provider.deleteVectorizeByProviderId({ name: 'meridian-index-tx-001', providerId: 'meridian-index-tx-001', dimensions: 768, metric: 'cosine' });
+
+    expect(apiCalls.map(({ url, init }) => `${init.method} ${url}`)).toEqual([
+      `GET https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/workers/workers/${WORKER_ID}`,
+      `DELETE https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/workers/workers/${WORKER_ID}`,
+      `GET https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/d1/database/${D1_ID}`,
+      `DELETE https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/d1/database/${D1_ID}`,
+      `GET https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/vectorize/v2/indexes/meridian-index-tx-001`,
+      `DELETE https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/vectorize/v2/indexes/meridian-index-tx-001`,
+    ]);
+  });
+
+  it('blocks Vectorize deletion when immutable attributes drift', async () => {
+    const { runner } = makeRunner();
+    const apiCalls = [];
+    const provider = createWranglerProvider({
+      runner,
+      profile: 'meridian',
+      authDirectory: '/Users/jay/Documents/meridian',
+      expectedAccountId: ACCOUNT_ID,
+      tokenProvider: async () => randomUUID(),
+      fetchImpl: async (url, init) => {
+        apiCalls.push({ url: String(url), init });
+        return cloudflareResponse({ name: 'meridian-index-tx-001', config: { dimensions: 384, metric: 'cosine' } });
+      },
+    });
+
+    await expect(provider.deleteVectorizeByProviderId({
+      name: 'meridian-index-tx-001',
+      providerId: 'meridian-index-tx-001',
+      dimensions: 768,
+      metric: 'cosine',
+    })).rejects.toMatchObject({ name: 'ProviderCommandError' });
+    expect(apiCalls).toHaveLength(1);
+  });
+
+  it('gets a short-lived Wrangler credential through the runner without putting it in arguments', async () => {
+    const { runner: baseRunner } = makeRunner();
+    const runnerCalls = [];
+    const credential = randomUUID();
+    const apiHeaders = [];
+    const runner = async (args, options) => {
+      runnerCalls.push({ args, options });
+      if (args[0] === 'auth' && args[1] === 'token') return { code: 0, stdout: JSON.stringify({ type: 'oauth', token: credential }) };
+      return baseRunner(args, options);
+    };
+    const provider = createWranglerProvider({
+      runner,
+      profile: 'meridian',
+      authDirectory: '/Users/jay/Documents/meridian',
+      expectedAccountId: ACCOUNT_ID,
+      fetchImpl: async (_url, init) => {
+        apiHeaders.push(init.headers.authorization);
+        return cloudflareResponse({ id: WORKER_ID, name: 'meridian-core-tx-001' });
+      },
+    });
+
+    await provider.reserveWorker({ workerName: 'meridian-core-tx-001' });
+
+    const tokenCall = runnerCalls.find(({ args }) => args[0] === 'auth' && args[1] === 'token');
+    expect(tokenCall.args).toEqual(expect.arrayContaining(['auth', 'token', '--json', '--profile', 'meridian']));
+    expect(tokenCall.args).not.toContain(credential);
+    expect(apiHeaders).toEqual([`Bearer ${credential}`, `Bearer ${credential}`]);
   });
 
   it('uses the bound auth directory for whoami because whoami does not accept --profile', async () => {
@@ -230,13 +379,14 @@ describe('Wrangler provider adapter', () => {
     expect(view.args).toEqual(expect.arrayContaining(['--config', 'candidate.jsonc', '--profile', 'meridian']));
   });
 
-  it('does not expose an automatic name-based delete when Wrangler lacks provider-ID deletion', async () => {
+  it('does not expose an automatic name-based delete command', async () => {
     const { runner } = makeRunner();
     const provider = createWranglerProvider({ runner, profile: 'meridian' });
 
-    expect(provider.deleteD1ByProviderId).toBeUndefined();
-    expect(provider.deleteVectorizeByProviderId).toBeUndefined();
-    expect(provider.reserveWorker).toBeUndefined();
+    expect(provider.deleteD1).toBeUndefined();
+    expect(provider.deleteVectorize).toBeUndefined();
+    expect(provider.deleteWorker).toBeUndefined();
+    expect(provider.reserveWorker).toBeTypeOf('function');
   });
 
   it('rejects a Vectorize create response whose immutable attributes drift', async () => {

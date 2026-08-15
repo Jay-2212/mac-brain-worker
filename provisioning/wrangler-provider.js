@@ -1,6 +1,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import { canonicalJson } from './contract.js';
+import { CloudflareApiError, createCloudflareApiClient } from './cloudflare-api.js';
 
 export class ProviderCommandError extends Error {
   constructor(operation, exitCode, { notFound = false } = {}) {
@@ -89,6 +90,64 @@ function jsonVersionName(value) {
   return null;
 }
 
+function safeProviderId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
+}
+
+function providerApiError(operation, error) {
+  if (!(error instanceof CloudflareApiError)) return error;
+  const wrapped = new ProviderCommandError(operation, error.status, { notFound: error.notFound });
+  wrapped.code = error.code;
+  wrapped.retryable = error.retryable;
+  return wrapped;
+}
+
+async function exactApiRead(operation, action) {
+  try {
+    return await action();
+  } catch (error) {
+    if (error instanceof CloudflareApiError && error.notFound) return null;
+    throw providerApiError(operation, error);
+  }
+}
+
+function providerIdentityError(operation) {
+  return new ProviderCommandError(operation, 0);
+}
+
+function normalizeWorkerResponse(value, expectedName, operation) {
+  const providerId = value?.id;
+  const name = value?.name;
+  if (!safeProviderId(providerId) || typeof name !== 'string' || name.length === 0 || (expectedName !== undefined && name !== expectedName)) {
+    throw providerIdentityError(operation);
+  }
+  return { kind: 'worker', name, providerId };
+}
+
+function normalizeD1Response(value, providerId, operation) {
+  const uuid = value?.uuid;
+  const name = value?.name;
+  if (typeof uuid !== 'string' || uuid.toLowerCase() !== providerId.toLowerCase() || typeof name !== 'string' || name.length === 0) {
+    throw providerIdentityError(operation);
+  }
+  return { kind: 'd1', name, providerId };
+}
+
+function normalizeVectorizeResponse(value, providerId, operation) {
+  const name = value?.name;
+  const dimensions = value?.dimensions ?? value?.config?.dimensions;
+  const metric = value?.metric ?? value?.config?.metric;
+  if (
+    name !== providerId ||
+    !Number.isSafeInteger(dimensions) ||
+    dimensions < 1 ||
+    !['cosine', 'euclidean', 'dot-product'].includes(metric)
+  ) {
+    throw providerIdentityError(operation);
+  }
+  return { kind: 'vectorize', name, providerId, dimensions, metric };
+}
+
 function appendGlobals(args, { profile, configPath, cwd } = {}) {
   const result = [...args];
   if (configPath) result.push('--config', configPath);
@@ -150,36 +209,170 @@ export function createProcessRunner({ binary = 'wrangler', cwd = process.cwd(), 
   });
 }
 
-export function createWranglerProvider({ runner = createProcessRunner(), profile, authDirectory, defaultConfigPath, expectedAccountId } = {}) {
+export function createWranglerProvider({
+  runner = createProcessRunner(),
+  profile,
+  authDirectory,
+  defaultConfigPath,
+  expectedAccountId,
+  tokenProvider,
+  tokenSupplier,
+  fetchImpl,
+  fetchTimeoutMs,
+  cloudflareApi,
+  apiClient,
+} = {}) {
   if (typeof runner !== 'function') throw new Error('provider runner is required');
   if (expectedAccountId !== undefined && !/^[0-9a-f]{32}$/i.test(expectedAccountId)) throw new Error('expectedAccountId must be a 32-character provider account ID');
 
-  async function invoke(operation, args, { input, capture = true, configPath = defaultConfigPath, useProfile = true, cwd } = {}) {
-    const result = await runner(appendGlobals(args, { profile: useProfile ? profile : undefined, configPath, cwd }), { input, capture, secret: typeof input === 'string' });
+  async function invoke(operation, args, { input, capture = true, configPath = defaultConfigPath, useProfile = true, cwd, secret = false } = {}) {
+    let result;
+    try {
+      result = await runner(appendGlobals(args, { profile: useProfile ? profile : undefined, configPath, cwd }), { input, capture, secret: secret || typeof input === 'string' });
+    } catch {
+      throw new ProviderCommandError(operation);
+    }
     if (!result || result.code !== 0) {
       throw new ProviderCommandError(operation, result?.code, { notFound: result?.notFound === true });
     }
     return result.stdout || '';
   }
 
+  async function identify() {
+    if (!expectedAccountId) throw new ProviderCommandError('whoami account selection', 0);
+    const authOutput = await invoke('auth list', ['auth', 'list'], { useProfile: false, cwd: authDirectory });
+    assertAuthProfileBinding(authOutput, profile, authDirectory);
+    const output = await invoke('whoami', ['whoami', '--json'], { useProfile: false, cwd: authDirectory });
+    const identity = parseJson(output, 'whoami');
+    const account = identity.accounts?.[0];
+    if (!identity.loggedIn || !account?.id) throw new ProviderCommandError('whoami identity', 0);
+    if (expectedAccountId && account.id.toLowerCase() !== expectedAccountId.toLowerCase()) throw new ProviderCommandError('whoami account selection', 0);
+    return {
+      authType: identity.authType || 'unknown',
+      profile: profile || 'default',
+      accountId: account.id,
+      accountName: account.name || 'unknown',
+      tokenPermissions: Array.isArray(identity.tokenPermissions) ? [...identity.tokenPermissions] : [],
+    };
+  }
+
+  async function readWranglerToken() {
+    const output = await invoke('auth token', ['auth', 'token', '--json'], {
+      useProfile: true,
+      cwd: authDirectory,
+      secret: true,
+    });
+    const credentials = parseJson(output, 'auth token');
+    if (!['oauth', 'api_token'].includes(credentials?.type) || typeof credentials.token !== 'string' || credentials.token.length === 0) {
+      throw new ProviderCommandError('auth token response parsing', 0);
+    }
+    return credentials.token;
+  }
+
+  let api = cloudflareApi || apiClient || null;
+  async function getCloudflareApi() {
+    if (api) return api;
+    const identity = await identify();
+    api = createCloudflareApiClient({
+      accountId: identity.accountId,
+      tokenProvider: tokenProvider || tokenSupplier || readWranglerToken,
+      fetchImpl,
+      fetchTimeoutMs,
+    });
+    return api;
+  }
+
+  async function inspectWorkerByProviderId({ name, providerId } = {}) {
+    if (!safeProviderId(providerId)) throw providerIdentityError('worker inspect identity');
+    const result = await exactApiRead('worker inspect', () => getCloudflareApi().then((client) => client.inspectWorker({ providerId })));
+    if (result === null) return null;
+    return normalizeWorkerResponse(result, name, 'worker inspect identity');
+  }
+
+  async function inspectD1ByProviderId({ providerId } = {}) {
+    if (!safeProviderId(providerId)) throw providerIdentityError('d1 inspect identity');
+    const result = await exactApiRead('d1 inspect', () => getCloudflareApi().then((client) => client.inspectD1({ providerId })));
+    if (result === null) return null;
+    return normalizeD1Response(result, providerId, 'd1 inspect identity');
+  }
+
+  async function inspectVectorizeByProviderId({ providerId } = {}) {
+    if (!safeProviderId(providerId)) throw providerIdentityError('vectorize inspect identity');
+    const result = await exactApiRead('vectorize inspect', () => getCloudflareApi().then((client) => client.inspectVectorize({ providerId })));
+    if (result === null) return null;
+    return normalizeVectorizeResponse(result, providerId, 'vectorize inspect identity');
+  }
+
+  async function reserveWorker({ workerName } = {}) {
+    if (!safeProviderId(workerName)) throw providerIdentityError('worker create identity');
+    let result;
+    try {
+      result = await getCloudflareApi().then((client) => client.createWorker({ name: workerName }));
+    } catch (error) {
+      throw providerApiError('worker create', error);
+    }
+    const created = normalizeWorkerResponse(result, workerName, 'worker create response identity');
+    const observed = await inspectWorkerByProviderId({ name: workerName, providerId: created.providerId });
+    if (!observed || observed.name !== created.name || observed.providerId !== created.providerId) {
+      throw providerIdentityError('worker create verification');
+    }
+    return created;
+  }
+
+  async function deleteWorkerByProviderId({ name, providerId } = {}) {
+    const current = await inspectWorkerByProviderId({ name, providerId });
+    if (!current) return { kind: 'worker', name: name || providerId, providerId, state: 'already_absent' };
+    try {
+      await (await getCloudflareApi()).deleteWorker({ providerId });
+    } catch (error) {
+      if (error instanceof CloudflareApiError && error.notFound) return { ...current, state: 'already_absent' };
+      throw providerApiError('worker delete', error);
+    }
+    return { ...current, state: 'deleted' };
+  }
+
+  async function deleteD1ByProviderId({ name, providerId } = {}) {
+    const current = await inspectD1ByProviderId({ providerId });
+    if (!current) return { kind: 'd1', name: name || providerId, providerId, state: 'already_absent' };
+    if (name !== undefined && current.name !== name) throw providerIdentityError('d1 delete identity');
+    try {
+      await (await getCloudflareApi()).deleteD1({ providerId });
+    } catch (error) {
+      if (error instanceof CloudflareApiError && error.notFound) return { ...current, state: 'already_absent' };
+      throw providerApiError('d1 delete', error);
+    }
+    return { ...current, state: 'deleted' };
+  }
+
+  async function deleteVectorizeByProviderId({ name, providerId, dimensions, metric } = {}) {
+    const current = await inspectVectorizeByProviderId({ providerId });
+    if (!current) return { kind: 'vectorize', name: name || providerId, providerId, dimensions, metric, state: 'already_absent' };
+    if (
+      (name !== undefined && current.name !== name) ||
+      (dimensions !== undefined && current.dimensions !== dimensions) ||
+      (metric !== undefined && current.metric !== metric)
+    ) {
+      throw providerIdentityError('vectorize delete identity');
+    }
+    try {
+      await (await getCloudflareApi()).deleteVectorize({ providerId });
+    } catch (error) {
+      if (error instanceof CloudflareApiError && error.notFound) return { ...current, state: 'already_absent' };
+      throw providerApiError('vectorize delete', error);
+    }
+    return { ...current, state: 'deleted' };
+  }
+
   return {
-    async identify() {
-      if (!expectedAccountId) throw new ProviderCommandError('whoami account selection', 0);
-      const authOutput = await invoke('auth list', ['auth', 'list'], { useProfile: false, cwd: authDirectory });
-      assertAuthProfileBinding(authOutput, profile, authDirectory);
-      const output = await invoke('whoami', ['whoami', '--json'], { useProfile: false, cwd: authDirectory });
-      const identity = parseJson(output, 'whoami');
-      const account = identity.accounts?.[0];
-      if (!identity.loggedIn || !account?.id) throw new ProviderCommandError('whoami identity', 0);
-      if (expectedAccountId && account.id.toLowerCase() !== expectedAccountId.toLowerCase()) throw new ProviderCommandError('whoami account selection', 0);
-      return {
-        authType: identity.authType || 'unknown',
-        profile: profile || 'default',
-        accountId: account.id,
-        accountName: account.name || 'unknown',
-        tokenPermissions: Array.isArray(identity.tokenPermissions) ? [...identity.tokenPermissions] : [],
-      };
-    },
+    identify,
+    atomicWorkerReservation: true,
+    reserveWorker,
+    inspectWorkerByProviderId,
+    deleteWorkerByProviderId,
+    inspectD1ByProviderId,
+    deleteD1ByProviderId,
+    inspectVectorizeByProviderId,
+    deleteVectorizeByProviderId,
 
     async inspectCapabilities({ model, configPath } = {}) {
       const identity = await this.identify();
