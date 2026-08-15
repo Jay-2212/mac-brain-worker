@@ -36,6 +36,14 @@ describe('Meridian Core handoff contract', () => {
     expect(read('compatibility/meridian-core.json')).toContain(`"api_version": "${API_VERSION}"`);
   });
 
+  it('documents the frozen Meridian control actions and privacy boundary', () => {
+    const document = read('docs/phase5/INDEXER_CONTROL_PROTOCOL.md');
+    expect(document).toContain('control_version: "1.0.0"');
+    for (const action of ['preview', 'index', 'rebuild', 'probe', 'delete-source', 'delete-all']) expect(document).toContain(`\`${action}\``);
+    expect(document).toContain('PURGE_CORE_DATA');
+    expect(document).toMatch(/never.*(absolute|root|content|vector|token)/is);
+  });
+
   it('documents every route exported by the Core Worker', () => {
     const document = read('docs/superpowers/specs/2026-08-14-meridian-core-contract-generalization-design.md');
     const routes = documentedRoutes(document);

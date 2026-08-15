@@ -303,6 +303,8 @@ describe('Core Worker routes', () => {
 
     const booleanOnly = await handleRequest(new Request('https://core.test/api/v1/purge', authorizedInit({ confirm: true })), env);
     expect(booleanOnly.status).toBe(400);
+    const legacyField = await handleRequest(new Request('https://core.test/api/v1/purge', authorizedInit({ confirm: 'PURGE_CORE_DATA' })), env);
+    expect(legacyField.status).toBe(400);
     const confirmed = await handleRequest(new Request('https://core.test/api/v1/purge', authorizedInit({ confirmation: 'PURGE_CORE_DATA' })), env);
     expect(confirmed.status).toBe(200);
     expect(await jsonResponse(confirmed)).toEqual({ purged: true });

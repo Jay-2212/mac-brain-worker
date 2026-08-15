@@ -25,4 +25,37 @@ describe('Meridian Core indexer client', () => {
     expect(() => createCoreClient({ baseUrl: 'http://127.0.0.1:8787', token: 'secret' })).toThrow(/Meridian Core/i);
     expect(() => createCoreClient({ baseUrl: 'http://127.0.0.1:8787', token: 'secret', allowInsecureLocalhost: true })).not.toThrow();
   });
+
+  it('uses the readiness, semantic search, and confirmed purge seams without exposing response bodies', async () => {
+    const calls = [];
+    const client = createCoreClient({
+      baseUrl: 'https://core.example.test',
+      token: 'secret-token',
+      fetchImpl: async (url, init) => {
+        calls.push({ url: String(url), init });
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            if (String(url).endsWith('/version')) return { api_version: '1.0.0' };
+            if (String(url).endsWith('/diagnostics')) return { components: {} };
+            if (String(url).endsWith('/search')) return { results: [] };
+            return { purged: true };
+          },
+        };
+      },
+    });
+    await expect(client.version()).resolves.toEqual({ api_version: '1.0.0' });
+    await expect(client.diagnostics()).resolves.toEqual({ components: {} });
+    await expect(client.search({ query: 'safe query', topK: 1 })).resolves.toEqual({ results: [] });
+    await expect(client.purge({ confirmation: 'PURGE_CORE_DATA' })).resolves.toMatchObject({ ok: true, status: 200 });
+    expect(calls.map((call) => `${call.init.method} ${call.url}`)).toEqual([
+      'GET https://core.example.test/version',
+      'GET https://core.example.test/diagnostics',
+      'POST https://core.example.test/api/v1/search',
+      'POST https://core.example.test/api/v1/purge',
+    ]);
+    expect(calls.at(-1).init.body).toBe(JSON.stringify({ confirmation: 'PURGE_CORE_DATA' }));
+    expect(calls.at(-1).init.body).not.toContain('secret-token');
+  });
 });

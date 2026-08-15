@@ -14,10 +14,13 @@ describe('Meridian indexer protocol', () => {
   it('is immutable and maps to the Core v1 route contract', () => {
     expect(INDEXER_PROTOCOL_VERSION).toBe('1.0.0');
     expect(CORE_ENDPOINTS).toEqual({
+      version: '/version',
+      diagnostics: '/diagnostics',
       reconcile: '/api/v1/sources/reconcile',
       ingest: '/api/v1/ingest',
       search: '/api/v1/search',
       deleteSource: '/api/v1/sources/delete',
+      purge: '/api/v1/purge',
       cleanup: '/api/v1/cleanup',
     });
     expect(Object.isFrozen(CORE_ENDPOINTS)).toBe(true);

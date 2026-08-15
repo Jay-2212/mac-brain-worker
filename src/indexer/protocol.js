@@ -6,12 +6,31 @@ import {
 } from '../core/contract.js';
 
 export const INDEXER_PROTOCOL_VERSION = '1.0.0';
+export const CONTROL_PROTOCOL_VERSION = INDEXER_PROTOCOL_VERSION;
+export const CONTROL_ACTIONS = Object.freeze([
+  'preview',
+  'index',
+  'rebuild',
+  'probe',
+  'delete-source',
+  'delete-all',
+]);
+export const CONTROL_PURGE_CONFIRMATION = 'PURGE_CORE_DATA';
+export const CONTROL_EXIT_CODES = Object.freeze({
+  ok: 0,
+  failed: 1,
+  recoverable: 2,
+  invalid: 64,
+});
 
 export const CORE_ENDPOINTS = Object.freeze({
+  version: '/version',
+  diagnostics: '/diagnostics',
   reconcile: '/api/v1/sources/reconcile',
   ingest: '/api/v1/ingest',
   search: '/api/v1/search',
   deleteSource: '/api/v1/sources/delete',
+  purge: '/api/v1/purge',
   cleanup: '/api/v1/cleanup',
 });
 
@@ -47,8 +66,18 @@ export class IndexerProtocolError extends Error {
   }
 }
 
+const CONTROL_FIELDS = new Set([
+  'control_version', 'action', 'baseUrl', 'sources', 'statePath',
+  'scopeId', 'sourceId', 'confirmation', 'allowInsecureLocalhost',
+  'rebuildToken', 'maxBytes', 'chunkSize', 'batchSize',
+]);
+
 function invalid(message) {
   throw new IndexerProtocolError(message);
+}
+
+function controlInvalid(message, code) {
+  throw new IndexerProtocolError(message, code);
 }
 
 function objectInput(value, label) {
@@ -179,6 +208,55 @@ export function createCleanupRequest({ limit = 100 } = {}) {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1_000) invalid('cleanup limit is invalid');
   return { limit };
 }
+
+export function createDeleteAllRequest(input = {}) {
+  const value = objectInput(input, 'delete-all request');
+  if (value.confirmation !== CONTROL_PURGE_CONFIRMATION) {
+    controlInvalid('explicit delete-all confirmation is required', 'confirmation_required');
+  }
+  return { confirmation: CONTROL_PURGE_CONFIRMATION };
+}
+
+export function createControlRequest(input, { allowLegacy = true } = {}) {
+  const value = objectInput(input, 'control request');
+  const unknown = Object.keys(value).find((key) => !CONTROL_FIELDS.has(key));
+  if (unknown) controlInvalid('control request contains an unknown field', 'unknown_field');
+
+  const hasVersion = Object.hasOwn(value, 'control_version');
+  const hasAction = Object.hasOwn(value, 'action');
+  let controlVersion = value.control_version;
+  let action = value.action;
+  let legacy = false;
+  if (!hasVersion && !hasAction) {
+    if (!allowLegacy) controlInvalid('control version and action are required', 'control_version_required');
+    controlVersion = CONTROL_PROTOCOL_VERSION;
+    action = 'index';
+    legacy = true;
+  } else {
+    if (!hasVersion) controlInvalid('control version is required when action is explicit', 'control_version_required');
+    if (!hasAction) controlInvalid('action is required when control version is explicit', 'action_required');
+    if (controlVersion !== CONTROL_PROTOCOL_VERSION) controlInvalid('control version is invalid', 'control_version_invalid');
+    if (typeof action !== 'string' || !CONTROL_ACTIONS.includes(action)) controlInvalid('action is invalid', 'action_invalid');
+  }
+  if (typeof action !== 'string' || !CONTROL_ACTIONS.includes(action)) controlInvalid('action is invalid', 'action_invalid');
+  if (value.baseUrl !== undefined && typeof value.baseUrl !== 'string') controlInvalid('base URL is invalid', 'base_url_invalid');
+  if (value.statePath !== undefined && typeof value.statePath !== 'string') controlInvalid('state path is invalid', 'state_path_invalid');
+  if (value.sources !== undefined && !Array.isArray(value.sources)) controlInvalid('sources are invalid', 'sources_invalid');
+  if (value.scopeId !== undefined && typeof value.scopeId !== 'string') controlInvalid('scope ID is invalid', 'scope_id_invalid');
+  if (value.sourceId !== undefined && typeof value.sourceId !== 'string') controlInvalid('source ID is invalid', 'source_id_invalid');
+  if (action === 'delete-all') createDeleteAllRequest(value);
+  if (action === 'delete-source' && value.scopeId === undefined && value.sourceId === undefined) {
+    controlInvalid('delete-source scope is required', 'scope_required');
+  }
+  return {
+    ...value,
+    control_version: controlVersion,
+    action,
+    ...(legacy ? { legacy: true } : {}),
+  };
+}
+
+export const validateControlRequest = createControlRequest;
 
 function safeJsonCheck(value) {
   if (typeof value === 'string' && (value.includes('\u0000') || value.startsWith('/') || value.startsWith('~') || value.includes('file://') || /^[A-Za-z]:[\\/]/.test(value))) invalid('protocol value contains a local path');

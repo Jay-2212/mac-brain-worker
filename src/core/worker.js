@@ -187,7 +187,7 @@ async function protectedRequest(request, env, pathname, url) {
   if (pathname === ROUTES.search) return json(await searchActive(store, env.AI, env.VECTOR_INDEX, body));
   if (pathname === ROUTES.deleteSource) return json(await deleteSourceData(store, env.VECTOR_INDEX, body.sourceId ?? body.source_id));
   if (pathname === ROUTES.purge) {
-    if (body.confirmation !== 'PURGE_CORE_DATA' && body.confirm !== 'PURGE_CORE_DATA') {
+    if (body.confirmation !== 'PURGE_CORE_DATA') {
       fail('PURGE_CONFIRMATION_REQUIRED', 'Explicit purge confirmation is required.');
     }
     return json(await purgeCoreData(store, env.VECTOR_INDEX));

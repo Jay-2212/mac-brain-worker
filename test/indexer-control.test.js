@@ -1,0 +1,138 @@
+import { describe, expect, it, vi } from 'vitest';
+import { dispatchControl } from '../scripts/indexer.mjs';
+import {
+  CONTROL_ACTIONS,
+  CONTROL_PROTOCOL_VERSION,
+  CONTROL_PURGE_CONFIRMATION,
+  createControlRequest,
+} from '../src/indexer/protocol.js';
+import { createMemoryStateStore } from '../src/indexer/runner.js';
+
+const ROOT = '/selected/root';
+const HASH = `sha256:${'a'.repeat(64)}`;
+const GENERATION = `g-${'b'.repeat(64)}`;
+
+function source(scopeId = 'scope-001') {
+  return { sourceId: scopeId, rootPath: ROOT, paths: ['notes'] };
+}
+
+function stateStore(records = {}) {
+  return createMemoryStateStore({
+    version: 2,
+    sources: Object.fromEntries(Object.entries(records).map(([sourceId, scopeId]) => [sourceId, {
+      relative_path: `${sourceId}.md`,
+      content_hash: HASH,
+      generation: GENERATION,
+      status: 'active',
+      scope_id: scopeId,
+      scope_identity: 'scope-identity',
+      root_identity: 'root-identity',
+    }])),
+  });
+}
+
+describe('Meridian control protocol', () => {
+  it('freezes the supported action set and rejects ambiguous or unknown requests', () => {
+    expect(CONTROL_PROTOCOL_VERSION).toBe('1.0.0');
+    expect(CONTROL_ACTIONS).toEqual(['preview', 'index', 'rebuild', 'probe', 'delete-source', 'delete-all']);
+    expect(createControlRequest({ baseUrl: 'https://core.example.test', sources: [source()] })).toMatchObject({
+      control_version: '1.0.0', action: 'index', legacy: true,
+    });
+    expect(() => createControlRequest({ action: 'index' })).toThrow(/control version/i);
+    expect(() => createControlRequest({ control_version: '1.0.0' })).toThrow(/action/i);
+    expect(() => createControlRequest({ control_version: '9.0.0', action: 'index' })).toThrow(/version/i);
+    expect(() => createControlRequest({ control_version: '1.0.0', action: 'unknown' })).toThrow(/action/i);
+    expect(() => createControlRequest({ control_version: '1.0.0', action: 'index', extra: true })).toThrow(/unknown/i);
+    expect(() => createControlRequest({ control_version: '1.0.0', action: 'delete-all', confirmation: true })).toThrow(/confirmation/i);
+  });
+
+  it('previews explicit local selections without constructing a Core client', async () => {
+    const createClient = vi.fn(() => { throw new Error('network must not be used'); });
+    const result = await dispatchControl({
+      control_version: '1.0.0', action: 'preview', sources: [source()],
+    }, {
+      createClient,
+      discoverFiles: async () => Object.assign([
+        { kind: 'file', absolutePath: `${ROOT}/notes/brief.md`, relativePath: 'notes/brief.md' },
+        { kind: 'skip', relativePath: 'notes/archive.bin', skip: { code: 'unsupported' } },
+      ], { scan: { complete: true, uncertain: false } }),
+      readIndexableFile: async () => ({ kind: 'file', content: 'local-only text' }),
+    });
+    expect(result).toMatchObject({ action: 'preview', status: 'ready', counts: { discovered: 2, supported: 1, skipped: 1, bytes: 15 } });
+    expect(result).not.toHaveProperty('rootPath');
+    expect(JSON.stringify(result)).not.toMatch(/selected\/root|local-only|vectors|token/i);
+    expect(createClient).not.toHaveBeenCalled();
+  });
+
+  it('delegates index and rebuild to the Task 3 runner and gives rebuild a private token', async () => {
+    const calls = [];
+    const runner = vi.fn(async (options) => {
+      calls.push(options);
+      return { status: 'completed', counts: { committed: 1 } };
+    });
+    const client = {};
+    const index = await dispatchControl({ control_version: '1.0.0', action: 'index', sources: [source()] }, { runner, client });
+    const rebuild = await dispatchControl({ control_version: '1.0.0', action: 'rebuild', sources: [source()], statePath: '/selected/state.json' }, {
+      runner, client, createRebuildToken: () => 'private-rebuild-token', stateStore: createMemoryStateStore(),
+    });
+    expect(index).toMatchObject({ action: 'index', status: 'completed', counts: { committed: 1 } });
+    expect(rebuild).toMatchObject({ action: 'rebuild', status: 'completed' });
+    expect(calls[0].sources[0]).not.toHaveProperty('rebuild');
+    expect(calls[1].sources[0]).toMatchObject({ rebuild: true, rebuildToken: 'private-rebuild-token' });
+  });
+
+  it('runs a real-path semantic probe and always attempts cleanup without exposing probe data', async () => {
+    const calls = [];
+    const client = {
+      async version() { calls.push('version'); return { api_version: '1.0.0' }; },
+      async diagnostics() { calls.push('diagnostics'); return { components: { d1: { ok: true }, migrations: { ok: true }, vectorize: { ok: true }, ai: { ok: true } } }; },
+      async begin(input) { calls.push(['begin', input]); },
+      async ingest(input) { calls.push(['ingest', input]); },
+      async commit(input) { calls.push(['commit', input]); },
+      async search() { calls.push('search'); return { results: [{ sourceId: calls.find((call) => Array.isArray(call) && call[0] === 'begin')[1].source_id }] }; },
+      async deleteSource(input) { calls.push(['deleteSource', input]); return { ok: true }; },
+    };
+    const result = await dispatchControl({ control_version: '1.0.0', action: 'probe', baseUrl: 'https://core.example.test' }, { client, probeId: 'deterministic' });
+    expect(result).toMatchObject({ action: 'probe', status: 'passed', readiness: { version: 'ok', diagnostics: 'ok', ingest: 'ok', search: 'ok', cleanup: 'ok' } });
+    expect(JSON.stringify(result)).not.toMatch(/Meridian semantic|probe-|token|vector/i);
+    expect(calls.at(-1)[0]).toBe('deleteSource');
+  });
+
+  it('classifies a cleanup failure as recoverable', async () => {
+    const client = {
+      version: async () => ({ api_version: '1.0.0' }),
+      diagnostics: async () => ({ ok: true }),
+      begin: async () => {}, ingest: async () => {}, commit: async () => {},
+      search: async () => ({ results: [{ sourceId: 'probe-cleanup-failure' }] }),
+      deleteSource: async () => ({ ok: false }),
+    };
+    const result = await dispatchControl({ control_version: '1.0.0', action: 'probe' }, { client, probeId: 'cleanup-failure' });
+    expect(result).toMatchObject({ status: 'cleanup_required', code: 'cleanup_required', exit_code: 2 });
+  });
+
+  it('deletes only one configured scope and persists acknowledged removals', async () => {
+    const store = stateStore({ 'remote-a': 'scope-a', 'remote-b': 'scope-b' });
+    const deleted = [];
+    const result = await dispatchControl({ control_version: '1.0.0', action: 'delete-source', scopeId: 'scope-a' }, {
+      stateStore: store,
+      client: { deleteSource: async ({ sourceId }) => { deleted.push(sourceId); return { ok: true }; } },
+    });
+    expect(result).toMatchObject({ status: 'completed', counts: { matched: 1, deleted: 1, failed: 0 } });
+    expect(deleted).toEqual(['remote-a']);
+    expect((await store.read()).sources).toEqual(expect.objectContaining({ 'remote-b': expect.any(Object) }));
+    expect((await store.read()).sources).not.toHaveProperty('remote-a');
+  });
+
+  it('requires explicit delete-all confirmation and clears local state only after Core purge', async () => {
+    const store = stateStore({ 'remote-a': 'scope-a' });
+    await expect(dispatchControl({ control_version: '1.0.0', action: 'delete-all' }, { stateStore: store, client: { purge: vi.fn() } })).rejects.toMatchObject({ code: 'confirmation_required' });
+    const purge = vi.fn(async (input) => {
+      expect(input).toEqual({ confirmation: CONTROL_PURGE_CONFIRMATION });
+      return { purged: true };
+    });
+    const result = await dispatchControl({ control_version: '1.0.0', action: 'delete-all', confirmation: CONTROL_PURGE_CONFIRMATION }, { stateStore: store, client: { purge } });
+    expect(result).toMatchObject({ status: 'completed', purged: true });
+    expect((await store.read()).sources).toEqual({});
+    expect(purge).toHaveBeenCalledTimes(1);
+  });
+});

@@ -5,6 +5,7 @@ import {
   createCleanupRequest,
   createCommitRequest,
   createDeleteSourceRequest,
+  createDeleteAllRequest,
   createIngestRequest,
   createSearchRequest,
 } from './protocol.js';
@@ -52,13 +53,40 @@ export function createCoreClient({ baseUrl: rawBaseUrl, token, fetchImpl = globa
     return response;
   }
 
+  async function get(path, signal) {
+    let response;
+    try {
+      response = await fetchImpl(new URL(path, root), {
+        method: 'GET',
+        headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+        ...(signal ? { signal } : {}),
+      });
+    } catch {
+      throw new IndexerRemoteError('remote_unavailable');
+    }
+    const ok = response?.ok ?? (Number(response?.status) >= 200 && Number(response?.status) < 300);
+    if (!ok) throw new IndexerRemoteError('remote_failed');
+    return response;
+  }
+
+  async function json(response) {
+    try {
+      return await response.json();
+    } catch {
+      throw new IndexerRemoteError('remote_failed');
+    }
+  }
+
   return Object.freeze({
+    version: async (signal) => json(await get(CORE_ENDPOINTS.version, signal)),
+    diagnostics: async (signal) => json(await get(CORE_ENDPOINTS.diagnostics, signal)),
     begin: (input) => post(CORE_ENDPOINTS.reconcile, createBeginRequest(input)),
     ingest: (input) => post(CORE_ENDPOINTS.ingest, createIngestRequest(input)),
     commit: (input) => post(CORE_ENDPOINTS.reconcile, createCommitRequest(input)),
     cancel: (input) => post(CORE_ENDPOINTS.reconcile, createCancelRequest(input)),
-    search: (input) => post(CORE_ENDPOINTS.search, createSearchRequest(input)),
+    search: async (input) => json(await post(CORE_ENDPOINTS.search, createSearchRequest(input), input?.signal)),
     deleteSource: (input) => post(CORE_ENDPOINTS.deleteSource, createDeleteSourceRequest(input), input?.signal),
-    cleanup: (input) => post(CORE_ENDPOINTS.cleanup, createCleanupRequest(input)),
+    purge: (input) => post(CORE_ENDPOINTS.purge, createDeleteAllRequest(input), input?.signal),
+    cleanup: async (input) => json(await post(CORE_ENDPOINTS.cleanup, createCleanupRequest(input), input?.signal)),
   });
 }
