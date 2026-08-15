@@ -34,6 +34,8 @@ const MANIFEST = {
 };
 
 const ACCOUNT = { profile: 'meridian', accountId: 'a'.repeat(32) };
+const OTHER_ACCOUNT = { profile: 'meridian', accountId: 'c'.repeat(32) };
+const WORKER_PROVIDER_ID = 'b'.repeat(32);
 const temporaryConfigRoots = [];
 let ARTIFACT_ROOT;
 
@@ -57,7 +59,7 @@ function clone(value) {
 }
 
 class FakeProvider {
-  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true, atomicWorkerReservation = true, migrationRetrySafe = false, migrationState = 'applied', migrationApplied = null, observedWorkerName = null, deleteNoOp = false, deleteReplacement = null } = {}) {
+  constructor({ failAt = null, preExisting = {}, vectorizeAttributesDrift = false, atomicDeleteByProviderId = true, atomicWorkerReservation = true, migrationRetrySafe = false, migrationState = 'applied', migrationApplied = null, observedWorkerName = null, deleteNoOp = false, deleteReplacement = null, account = ACCOUNT, crashAfterCreate = null, deleteFailAt = null, deleteInterruptAt = null, inspectFailAt = null } = {}) {
     this.failAt = failAt;
     this.vectorizeAttributesDrift = vectorizeAttributesDrift;
     this.migrationRetrySafe = migrationRetrySafe;
@@ -67,6 +69,11 @@ class FakeProvider {
     this.observedWorkerName = observedWorkerName;
     this.deleteNoOp = deleteNoOp;
     this.deleteReplacement = deleteReplacement;
+    this.account = account;
+    this.crashAfterCreate = crashAfterCreate;
+    this.deleteFailAt = deleteFailAt;
+    this.deleteInterruptAt = deleteInterruptAt;
+    this.inspectFailAt = inspectFailAt;
     this.calls = [];
     this.configPaths = [];
     this.resources = {
@@ -91,7 +98,7 @@ class FakeProvider {
 
   async identify() {
     this.calls.push('identify');
-    return ACCOUNT;
+    return this.account;
   }
 
   async inspectCapabilities({ configPath } = {}) {
@@ -120,8 +127,11 @@ class FakeProvider {
     this.configPaths.push({ operation: 'reserve-worker', configPath });
     this.maybeFail('reserve-worker');
     if (this.resources.worker) throw new Error('worker name already exists');
-    const resource = { kind: 'worker', name: workerName, providerId: workerName };
+    const resource = { kind: 'worker', name: workerName, providerId: WORKER_PROVIDER_ID };
     this.resources.worker = clone(resource);
+    if (this.crashAfterCreate === 'worker') {
+      throw Object.assign(new Error('provider outcome is ambiguous'), { code: 'provider_timeout', ambiguous: true });
+    }
     return resource;
   }
 
@@ -131,6 +141,9 @@ class FakeProvider {
     this.maybeFail('d1');
     const resource = { kind: 'd1', name, providerId: `d1-${name}` };
     this.resources.d1.push(resource);
+    if (this.crashAfterCreate === 'd1') {
+      throw Object.assign(new Error('provider outcome is ambiguous'), { code: 'provider_timeout', ambiguous: true });
+    }
     return resource;
   }
 
@@ -140,6 +153,9 @@ class FakeProvider {
     this.maybeFail('vectorize');
     const resource = { kind: 'vectorize', name, providerId: name, dimensions: this.vectorizeAttributesDrift ? dimensions / 2 : dimensions, metric };
     this.resources.vectorize.push(resource);
+    if (this.crashAfterCreate === 'vectorize') {
+      throw Object.assign(new Error('provider outcome is ambiguous'), { code: 'provider_timeout', ambiguous: true });
+    }
     return resource;
   }
 
@@ -160,7 +176,7 @@ class FakeProvider {
     this.calls.push({ operation: 'upload', secretFilePath });
     this.configPaths.push({ operation: 'upload', configPath });
     this.maybeFail('upload');
-    this.resources.worker = { kind: 'worker', name: workerName, providerId: workerName };
+    this.resources.worker = { ...(this.resources.worker || { kind: 'worker', providerId: WORKER_PROVIDER_ID }), name: workerName };
     return { workerName, versionId: TEST_VERSION_ID };
   }
 
@@ -177,33 +193,91 @@ class FakeProvider {
     return { workerName: this.observedWorkerName || workerName, versionId, state: 'observed' };
   }
 
+  async inspectWorkerByProviderId({ name, providerId }) {
+    this.calls.push({ operation: 'inspect-worker', name, providerId });
+    if (this.inspectFailAt === 'worker') throw Object.assign(new Error('provider read failed'), { code: 'provider_timeout' });
+    const resource = this.resources.worker;
+    return resource && resource.providerId === providerId ? clone(resource) : resource ? clone(resource) : null;
+  }
+
+  async inspectD1ByProviderId({ providerId }) {
+    this.calls.push({ operation: 'inspect-d1', providerId });
+    if (this.inspectFailAt === 'd1') throw Object.assign(new Error('provider read failed'), { code: 'provider_timeout' });
+    return clone(this.resources.d1.find((resource) => resource.providerId === providerId) || null);
+  }
+
+  async inspectVectorizeByProviderId({ providerId }) {
+    this.calls.push({ operation: 'inspect-vectorize', providerId });
+    if (this.inspectFailAt === 'vectorize') throw Object.assign(new Error('provider read failed'), { code: 'provider_timeout' });
+    return clone(this.resources.vectorize.find((resource) => resource.providerId === providerId) || null);
+  }
+
+  deleteFailure(kind) {
+    if (this.deleteFailAt !== kind && this.deleteInterruptAt !== kind) return null;
+    const error = new Error('cleanup outcome is uncertain');
+    error.code = this.deleteInterruptAt === kind ? 'provider_timeout' : `fake_delete_${kind}_failed`;
+    error.ambiguous = this.deleteInterruptAt === kind;
+    return error;
+  }
+
+  async deleteWorkerByProviderId({ name, providerId }) {
+    this.calls.push({ operation: 'delete-worker', name, providerId });
+    const current = this.resources.worker;
+    if (!current) return { kind: 'worker', name, providerId, state: 'already_absent' };
+    if (current.providerId !== providerId || current.name !== name) throw new Error('provider ID mismatch');
+    const failure = this.deleteFailure('worker');
+    if (failure && this.deleteInterruptAt !== 'worker') throw failure;
+    if (!this.deleteNoOp) this.resources.worker = this.deleteReplacement?.kind === 'worker'
+      ? { kind: 'worker', name: this.deleteReplacement.name, providerId }
+      : null;
+    if (failure) throw failure;
+    return { kind: 'worker', name, providerId, state: 'deleted' };
+  }
+
   async deleteD1ByProviderId({ name, providerId }) {
-    this.calls.push({ operation: 'delete-d1', name });
-    const current = this.resources.d1.find((resource) => resource.name === name);
-    if (current?.providerId !== providerId) throw new Error('provider ID mismatch');
+    this.calls.push({ operation: 'delete-d1', name, providerId });
+    const current = this.resources.d1.find((resource) => resource.providerId === providerId);
+    if (!current) return { kind: 'd1', name, providerId, state: 'already_absent' };
+    if (current.name !== name) throw new Error('provider ID mismatch');
+    const failure = this.deleteFailure('d1');
+    if (failure && this.deleteInterruptAt !== 'd1') throw failure;
     if (this.deleteReplacement?.kind === 'd1') {
       this.resources.d1 = [{ kind: 'd1', name: this.deleteReplacement.name, providerId }];
     } else if (!this.deleteNoOp) this.resources.d1 = this.resources.d1.filter((resource) => resource.name !== name);
+    if (failure) throw failure;
     return { name, state: 'deleted' };
   }
 
   async deleteVectorizeByProviderId({ name, providerId, dimensions, metric }) {
-    this.calls.push({ operation: 'delete-vectorize', name });
-    const current = this.resources.vectorize.find((resource) => resource.name === name);
-    if (current?.providerId !== providerId || current.dimensions !== dimensions || current.metric !== metric) throw new Error('provider attributes mismatch');
+    this.calls.push({ operation: 'delete-vectorize', name, providerId });
+    const current = this.resources.vectorize.find((resource) => resource.providerId === providerId);
+    if (!current) return { kind: 'vectorize', name, providerId, dimensions, metric, state: 'already_absent' };
+    if (current.name !== name || current.dimensions !== dimensions || current.metric !== metric) throw new Error('provider attributes mismatch');
+    const failure = this.deleteFailure('vectorize');
+    if (failure && this.deleteInterruptAt !== 'vectorize') throw failure;
     if (this.deleteReplacement?.kind === 'vectorize') {
       this.resources.vectorize = [{ kind: 'vectorize', name: this.deleteReplacement.name, providerId, dimensions, metric }];
     } else if (!this.deleteNoOp) this.resources.vectorize = this.resources.vectorize.filter((resource) => resource.name !== name);
+    if (failure) throw failure;
     return { name, state: 'deleted' };
   }
 }
 
-function memoryStore() {
+function memoryStore({ failAtSave = null } = {}) {
   let current = null;
+  let saveCount = 0;
   return {
     async load() { return current ? clone(current) : null; },
-    async save(ledger) { current = clone(ledger); },
+    async save(ledger) {
+      saveCount += 1;
+      if (saveCount === failAtSave) {
+        failAtSave = null;
+        throw Object.assign(new Error('ledger store interrupted'), { code: 'ledger_store_interrupted' });
+      }
+      current = clone(ledger);
+    },
     get() { return current ? clone(current) : null; },
+    saves() { return saveCount; },
   };
 }
 
@@ -245,6 +319,15 @@ describe('transactional provisioning', () => {
     expect(result.ledger.candidate).toEqual(result.candidate);
     expect(result.ledger.created.d1.createdByTransaction).toBe(true);
     expect(result.ledger.created.vectorize.createdByTransaction).toBe(true);
+    expect(result.ledger.created.worker.providerId).toBe(WORKER_PROVIDER_ID);
+    expect(result.ledger.mutations.filter(({ operation }) => operation.startsWith('create-')).map(({ operation, status, classification }) => [operation, status, classification])).toEqual([
+      ['create-worker', 'started', 'create_intent'],
+      ['create-worker', 'succeeded', 'create_succeeded'],
+      ['create-d1', 'started', 'create_intent'],
+      ['create-d1', 'succeeded', 'create_succeeded'],
+      ['create-vectorize', 'started', 'create_intent'],
+      ['create-vectorize', 'succeeded', 'create_succeeded'],
+    ]);
     expect(result.ledger.secret).toEqual({ name: 'MERIDIAN_CORE_TOKEN', state: 'stored' });
     expect(JSON.stringify(result)).not.toMatch(/secret-value|document contents/);
     expect(provider.calls.map((call) => typeof call === 'string' ? call : call.operation)).toEqual([
@@ -262,6 +345,93 @@ describe('transactional provisioning', () => {
     expect(provider.resources.d1).toHaveLength(0);
     expect(provider.resources.vectorize).toHaveLength(0);
     expect(provider.resources.worker).toBeNull();
+  });
+
+  it.each(['worker', 'd1', 'vectorize'])('records an ambiguous %s create and never adopts it on resume', async (kind) => {
+    const provider = new FakeProvider({ crashAfterCreate: kind });
+    const store = memoryStore();
+    const transactionId = `tx-ambiguous-${kind}`;
+
+    await expect(provision(options(provider, store, transactionId))).rejects.toMatchObject({ code: 'provider_timeout' });
+    const firstLedger = store.get();
+    const createMutations = firstLedger.mutations.filter(({ operation }) => operation === `create-${kind}`);
+    expect(createMutations.at(-1)).toMatchObject({ status: 'blocked', classification: 'ambiguous' });
+
+    provider.crashAfterCreate = null;
+    await expect(provision(options(provider, store, transactionId))).rejects.toMatchObject({ code: 'uncertain_resource_ownership' });
+    expect(provider.calls.filter((call) => call === `create-${kind}` || call === 'reserve-worker' && kind === 'worker')).toHaveLength(1);
+  });
+
+  it('fails closed on an ambiguous Worker response even when no resource is visible on retry', async () => {
+    const provider = new FakeProvider();
+    const originalReserve = provider.reserveWorker.bind(provider);
+    provider.reserveWorker = async ({ workerName, configPath }) => {
+      provider.calls.push('reserve-worker');
+      provider.configPaths.push({ operation: 'reserve-worker', configPath });
+      return { kind: 'worker', name: workerName };
+    };
+    const store = memoryStore();
+    const transactionId = 'tx-ambiguous-worker-response';
+
+    await expect(provision(options(provider, store, transactionId))).rejects.toMatchObject({ code: 'provider_identity_invalid' });
+    expect(store.get().mutations.at(-1)).toMatchObject({ operation: 'create-worker', status: 'blocked', classification: 'ambiguous' });
+
+    provider.reserveWorker = originalReserve;
+    await expect(provision(options(provider, store, transactionId))).rejects.toMatchObject({ code: 'uncertain_resource_ownership' });
+    expect(provider.calls.filter((call) => call === 'reserve-worker')).toHaveLength(1);
+  });
+
+  it('fails closed when a create boundary reports an invalid provider identity', async () => {
+    const provider = new FakeProvider();
+    provider.createD1 = async ({ name }) => {
+      provider.calls.push('create-d1');
+      provider.resources.d1.push({ kind: 'd1', name, providerId: `d1-${name}` });
+      throw Object.assign(new Error('provider identity was not proven'), { code: 'provider_identity_invalid' });
+    };
+    const store = memoryStore();
+    const transactionId = 'tx-identity-invalid-create';
+
+    await expect(provision(options(provider, store, transactionId))).rejects.toMatchObject({ code: 'provider_identity_invalid' });
+    expect(store.get().mutations.at(-1)).toMatchObject({ operation: 'create-d1', status: 'blocked', classification: 'ambiguous' });
+
+    await expect(provision(options(provider, store, transactionId))).rejects.toMatchObject({ code: 'uncertain_resource_ownership' });
+    expect(provider.calls.filter((call) => call === 'create-d1')).toHaveLength(1);
+  });
+
+  it('does not cross a ledger-store interruption after Worker creation into D1 mutation', async () => {
+    const provider = new FakeProvider();
+    const store = memoryStore({ failAtSave: 3 });
+    const transactionId = 'tx-worker-ledger-interruption';
+
+    await expect(provision(options(provider, store, transactionId))).rejects.toBeTruthy();
+    expect(provider.calls).not.toContain('create-d1');
+    expect(store.get().mutations.at(-1)).toMatchObject({ operation: 'create-worker', status: 'started', classification: 'create_intent' });
+
+    await expect(provision(options(provider, store, transactionId))).rejects.toMatchObject({ code: 'uncertain_resource_ownership' });
+    expect(provider.calls.filter((call) => call === 'reserve-worker')).toHaveLength(1);
+  });
+
+  it('rejects an account change before resuming a recorded resource', async () => {
+    const provider = new FakeProvider({ failAt: 'vectorize' });
+    const store = memoryStore();
+    const transactionId = 'tx-account-change-resume';
+    await expect(provision(options(provider, store, transactionId))).rejects.toBeTruthy();
+
+    provider.failAt = null;
+    provider.account = OTHER_ACCOUNT;
+    await expect(provision(options(provider, store, transactionId))).rejects.toMatchObject({ code: 'account_context_changed' });
+    expect(provider.calls.filter((call) => call === 'reserve-worker')).toHaveLength(1);
+  });
+
+  it('accepts an unchanged account ID with different hexadecimal casing on resume', async () => {
+    const provider = new FakeProvider({ failAt: 'vectorize' });
+    const store = memoryStore();
+    const transactionId = 'tx-account-case-resume';
+    await expect(provision(options(provider, store, transactionId))).rejects.toBeTruthy();
+
+    provider.failAt = null;
+    provider.account = { ...ACCOUNT, accountId: ACCOUNT.accountId.toUpperCase() };
+    await expect(provision(options(provider, store, transactionId))).resolves.toMatchObject({ ledger: { state: 'validated' } });
   });
 
   it('uses one account-pinned bootstrap config for capability, inventory, and resource creation', async () => {
@@ -500,10 +670,101 @@ describe('ownership-safe rollback', () => {
     const deleteCalls = provider.calls.filter((call) => typeof call === 'object' && call.operation.startsWith('delete-'));
     const twice = await rollback({ ledger: once, provider, ledgerStore: store, clock: () => '2026-08-14T12:02:00.000Z' });
 
-    expect(once.rollback.state).toBe('blocked');
-    expect(deleteCalls).toHaveLength(2);
-    expect(twice.rollback.state).toBe('blocked');
-    expect(provider.calls.filter((call) => typeof call === 'object' && call.operation.startsWith('delete-'))).toHaveLength(2);
+    expect(once.rollback.state).toBe('rolled_back');
+    expect(deleteCalls).toHaveLength(3);
+    expect(deleteCalls.map(({ operation, providerId }) => [operation, providerId])).toEqual([
+      ['delete-vectorize', result.ledger.created.vectorize.providerId],
+      ['delete-d1', result.ledger.created.d1.providerId],
+      ['delete-worker', result.ledger.created.worker.providerId],
+    ]);
+    expect(provider.calls.filter((call) => typeof call === 'object' && call.operation.startsWith('inspect-')).map(({ operation, providerId }) => [operation, providerId])).toEqual([
+      ['inspect-vectorize', result.ledger.created.vectorize.providerId],
+      ['inspect-vectorize', result.ledger.created.vectorize.providerId],
+      ['inspect-d1', result.ledger.created.d1.providerId],
+      ['inspect-d1', result.ledger.created.d1.providerId],
+      ['inspect-worker', result.ledger.created.worker.providerId],
+      ['inspect-worker', result.ledger.created.worker.providerId],
+    ]);
+    expect(provider.resources).toEqual({ worker: null, d1: [], vectorize: [] });
+    expect(twice.rollback.state).toBe('rolled_back');
+    expect(provider.calls.filter((call) => typeof call === 'object' && call.operation.startsWith('delete-'))).toHaveLength(3);
+  });
+
+  it('records an exact-read cleanup failure and retries without guessing ownership', async () => {
+    const provider = new FakeProvider({ inspectFailAt: 'vectorize' });
+    const store = memoryStore();
+    const result = await provision(options(provider, store, 'tx-rollback-read-failure'));
+
+    const failed = await rollback({ ledger: result.ledger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+    expect(failed.rollback.state).toBe('failed');
+    expect(failed.rollback.actions).toEqual([expect.objectContaining({ resource: 'vectorize', state: 'inspect_failed' })]);
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation.startsWith('delete-'))).toBe(false);
+
+    provider.inspectFailAt = null;
+    const retried = await rollback({ ledger: failed, provider, ledgerStore: store, clock: () => '2026-08-14T12:02:00.000Z' });
+    expect(retried.rollback.state).toBe('rolled_back');
+    expect(provider.resources).toEqual({ worker: null, d1: [], vectorize: [] });
+  });
+
+  it('records failed cleanup and retries only after the provider failure is cleared', async () => {
+    const provider = new FakeProvider({ deleteFailAt: 'vectorize' });
+    const store = memoryStore();
+    const result = await provision(options(provider, store, 'tx-rollback-delete-failure'));
+
+    const failed = await rollback({ ledger: result.ledger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+    expect(failed.rollback.state).toBe('failed');
+    expect(failed.rollback.actions).toEqual([expect.objectContaining({ resource: 'vectorize', state: 'delete_failed' })]);
+    expect(provider.resources.vectorize).toHaveLength(1);
+    expect(provider.resources.d1).toHaveLength(1);
+    expect(provider.resources.worker).not.toBeNull();
+
+    provider.deleteFailAt = null;
+    const retried = await rollback({ ledger: failed, provider, ledgerStore: store, clock: () => '2026-08-14T12:02:00.000Z' });
+    expect(retried.rollback.state).toBe('rolled_back');
+    expect(provider.resources).toEqual({ worker: null, d1: [], vectorize: [] });
+  });
+
+  it('records an interrupted delete and treats the exact absence as idempotent on retry', async () => {
+    const provider = new FakeProvider({ deleteInterruptAt: 'vectorize' });
+    const store = memoryStore();
+    const result = await provision(options(provider, store, 'tx-rollback-delete-interrupted'));
+
+    const interrupted = await rollback({ ledger: result.ledger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+    expect(interrupted.rollback.state).toBe('failed');
+    expect(interrupted.rollback.actions).toEqual([expect.objectContaining({ resource: 'vectorize', state: 'delete_interrupted' })]);
+    expect(provider.resources.vectorize).toHaveLength(0);
+
+    provider.deleteInterruptAt = null;
+    const retried = await rollback({ ledger: interrupted, provider, ledgerStore: store, clock: () => '2026-08-14T12:02:00.000Z' });
+    expect(retried.rollback.state).toBe('rolled_back');
+    expect(retried.rollback.actions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ resource: 'vectorize', state: 'already_absent' }),
+    ]));
+  });
+
+  it('treats exact provider-ID absence as idempotent without an inventory fallback', async () => {
+    const provider = new FakeProvider();
+    const store = memoryStore();
+    const result = await provision(options(provider, store, 'tx-rollback-exact-absence'));
+    provider.resources.vectorize = [];
+    provider.inventory = undefined;
+
+    const rolledBack = await rollback({ ledger: result.ledger, provider, ledgerStore: store, clock: () => '2026-08-14T12:01:00.000Z' });
+
+    expect(rolledBack.rollback.state).toBe('rolled_back');
+    expect(rolledBack.rollback.actions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ resource: 'vectorize', state: 'already_absent' }),
+    ]));
+    expect(provider.resources).toEqual({ worker: null, d1: [], vectorize: [] });
+  });
+
+  it('rejects rollback after the provider account changes without inspecting or deleting', async () => {
+    const provider = new FakeProvider();
+    const result = await provision(options(provider, memoryStore(), 'tx-rollback-account-change'));
+    provider.account = OTHER_ACCOUNT;
+
+    await expect(rollback({ ledger: result.ledger, provider, ledgerStore: memoryStore() })).rejects.toMatchObject({ code: 'account_context_changed' });
+    expect(provider.calls.filter((call) => typeof call === 'object' && (call.operation.startsWith('inspect-') || call.operation.startsWith('delete-')))).toHaveLength(0);
   });
 
   it('blocks automatic rollback when the provider lacks atomic provider-ID deletion', async () => {

@@ -74,6 +74,70 @@ describe('nonsecret transaction ledger', () => {
     expect(ledger.mutations).toEqual([]);
     expect(next.mutations).toHaveLength(1);
     expect(next.updatedAt).toBe('2026-08-14T12:01:00.000Z');
+    expect(next.mutations[0].classification).toBe('create_intent');
+  });
+
+  it('requires a durable Worker provider identity in transaction-owned state', () => {
+    const ledger = createLedger({ transactionId: 'tx-ledger-worker-id', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY, now: '2026-08-14T12:00:00.000Z' });
+    const worker = {
+      kind: 'worker',
+      name: 'meridian-core-tx-ledger-worker-id',
+      providerId: 'meridian-core-tx-ledger-worker-id',
+      createdByTransaction: true,
+    };
+
+    expect(() => updateLedger(ledger, {
+      created: { ...ledger.created, worker },
+    })).toThrow(/durable|provider identity/i);
+
+    const durable = updateLedger(ledger, {
+      created: {
+        ...ledger.created,
+        worker: { ...worker, providerId: 'b'.repeat(32) },
+      },
+    });
+    expect(durable.created.worker.providerId).toBe('b'.repeat(32));
+  });
+
+  it('requires durable Worker IDs from storage locations and bounds rollback identities', () => {
+    const ledger = createLedger({ transactionId: 'tx-ledger-worker-id-context', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY, now: '2026-08-14T12:00:00.000Z' });
+    const workerName = 'meridian-core-tx-ledger-worker-id-context';
+
+    expect(() => updateLedger(ledger, {
+      created: { ...ledger.created, worker: { name: workerName, providerId: workerName, createdByTransaction: true } },
+    })).toThrow(/durable|provider identity/i);
+
+    expect(() => recordMutation(ledger, {
+      operation: 'create-worker',
+      status: 'succeeded',
+      resource: { name: workerName, providerId: workerName },
+    })).toThrow(/durable|provider identity/i);
+
+    expect(() => recordMutation(ledger, {
+      operation: 'create-d1',
+      status: 'succeeded',
+    })).toThrow(/resource|provider/i);
+
+    expect(() => updateLedger(ledger, {
+      rollback: {
+        state: 'running',
+        actions: [{ resource: 'd1', providerId: 'x'.repeat(129), state: 'deleted' }],
+      },
+    })).toThrow(/bounded|provider identity/i);
+  });
+
+  it('bounds and revalidates the nonsecret account identity', () => {
+    expect(() => createLedger({
+      transactionId: 'tx-ledger-account-profile',
+      manifest: MANIFEST,
+      account: { profile: 'p'.repeat(193), accountId: ACCOUNT.accountId },
+      inventory: INVENTORY,
+    })).toThrow(/profile|bounded/i);
+
+    const ledger = createLedger({ transactionId: 'tx-ledger-account-update', manifest: MANIFEST, account: ACCOUNT, inventory: INVENTORY });
+    expect(() => updateLedger(ledger, {
+      account: { profile: 'meridian', accountId: 'not-an-account-id' },
+    })).toThrow(/account|identity/i);
   });
 
   it('persists atomically with private file permissions and rejects secret material', async () => {

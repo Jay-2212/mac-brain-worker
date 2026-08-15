@@ -32,8 +32,9 @@ const LEDGER_KEYS = new Set(['ledgerVersion', 'transactionId', 'startedAt', 'upd
 const RESOURCE_KEYS = new Set(['kind', 'name', 'providerId', 'createdByTransaction', 'dimensions', 'metric', 'workerName', 'versionId', 'databaseName', 'reason']);
 const CANDIDATE_KEYS = new Set(['kind', 'candidateVersion', 'transactionId', 'accountId', 'manifest', 'resources', 'deployment', 'artifact']);
 const CANDIDATE_RESOURCE_KEYS = new Set(['kind', 'name', 'providerId', 'createdByTransaction', 'dimensions', 'metric']);
-const MUTATION_KEYS = new Set(['operation', 'status', 'resource', 'reason', 'recordedAt']);
+const MUTATION_KEYS = new Set(['operation', 'status', 'classification', 'resource', 'reason', 'recordedAt']);
 const ROLLBACK_ACTION_KEYS = new Set(['resource', 'name', 'providerId', 'state', 'reason']);
+const RESOURCE_KINDS = new Set(['worker', 'd1', 'vectorize']);
 const LEDGER_STATES = new Set(['planned', 'provisioning', 'failed', 'validated', 'candidate_deployed', 'rolled_back']);
 const MUTATION_STATES = new Set(['started', 'succeeded', 'failed', 'blocked']);
 const DEPLOYMENT_STATES = new Set(['uploaded', 'deployed']);
@@ -45,6 +46,9 @@ const VALIDATION_CHECK_STATUSES = new Set(['passed', 'failed', 'pending', 'skipp
 const VALIDATION_CHECK_NAME_PATTERN = /^[a-z][a-z0-9_.:-]{0,95}$/i;
 const SAFE_TEXT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._:#%+@-]{0,191}$/;
 const SAFE_RELATIVE_PATH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,191}$/;
+const SAFE_PROVIDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const WORKER_PROVIDER_ID_PATTERN = /^[0-9a-f]{32}$/i;
+const MUTATION_CLASSIFICATION_PATTERN = /^[a-z][a-z0-9_.:-]{0,63}$/i;
 
 function clone(value) {
   return structuredClone(value);
@@ -91,15 +95,43 @@ function assertSafeRelativePath(value, field) {
   }
 }
 
-function assertResourceShape(resource, field) {
+function assertProviderId(value, field, { worker = false } = {}) {
+  if (typeof value !== 'string' || !SAFE_PROVIDER_ID_PATTERN.test(value)) throw new Error(`${field} is not a bounded provider identity`);
+  if (worker && !WORKER_PROVIDER_ID_PATTERN.test(value)) throw new Error(`${field} is not a durable Worker provider identity`);
+}
+
+function assertResourceShape(resource, field, { requireProviderId = false, allowNameWorkerId = false, requireDurableWorkerId = false } = {}) {
   if (resource === null || resource === undefined) return;
   if (!resource || typeof resource !== 'object' || Array.isArray(resource)) throw new Error(`${field} must be an object`);
   assertOnlyKeys(resource, RESOURCE_KEYS, field);
+  if (resource.kind !== undefined && !RESOURCE_KINDS.has(resource.kind)) throw new Error(`${field}.kind is invalid`);
   for (const key of ['kind', 'name', 'providerId', 'metric', 'workerName', 'versionId', 'databaseName', 'reason']) {
     if (resource[key] !== undefined) assertSafeText(resource[key], `${field}.${key}`);
   }
+  if (requireProviderId && typeof resource.providerId !== 'string') throw new Error(`${field}.providerId is required for durable ownership`);
+  if (resource.providerId !== undefined) {
+    assertProviderId(resource.providerId, `${field}.providerId`, {
+      worker: requireDurableWorkerId || (resource.kind === 'worker' && !(allowNameWorkerId && resource.providerId === resource.name)),
+    });
+  }
   if (resource.createdByTransaction !== undefined && typeof resource.createdByTransaction !== 'boolean') throw new Error(`${field}.createdByTransaction is invalid`);
   if (resource.dimensions !== undefined && (!Number.isInteger(resource.dimensions) || resource.dimensions < 1)) throw new Error(`${field}.dimensions is invalid`);
+}
+
+function inferredMutationClassification(operation, status) {
+  if (typeof operation === 'string' && /^create-(worker|d1|vectorize)$/.test(operation)) {
+    if (status === 'started') return 'create_intent';
+    if (status === 'succeeded') return 'create_succeeded';
+    if (status === 'blocked') return 'ambiguous';
+    if (status === 'failed') return 'create_failed';
+  }
+  if (typeof operation === 'string' && /^delete-(worker|d1|vectorize)$/.test(operation)) {
+    if (status === 'started') return 'delete_intent';
+    if (status === 'succeeded') return 'delete_succeeded';
+    if (status === 'blocked') return 'delete_blocked';
+    if (status === 'failed') return 'delete_failed';
+  }
+  return status;
 }
 
 function assertMutationShape(mutation, field = 'mutation') {
@@ -107,7 +139,17 @@ function assertMutationShape(mutation, field = 'mutation') {
   assertOnlyKeys(mutation, MUTATION_KEYS, field);
   assertSafeText(mutation.operation, `${field}.operation`);
   if (typeof mutation.status !== 'string' || !MUTATION_STATES.has(mutation.status)) throw new Error(`${field}.status is invalid`);
-  assertResourceShape(mutation.resource, `${field}.resource`);
+  if (mutation.classification !== undefined && (typeof mutation.classification !== 'string' || !MUTATION_CLASSIFICATION_PATTERN.test(mutation.classification))) {
+    throw new Error(`${field}.classification is invalid`);
+  }
+  const createKind = mutation.operation.match(/^create-(worker|d1|vectorize)$/)?.[1];
+  if (createKind && mutation.status === 'succeeded' && (!mutation.resource || typeof mutation.resource !== 'object' || Array.isArray(mutation.resource))) {
+    throw new Error(`${field}.resource is required for a successful create`);
+  }
+  assertResourceShape(mutation.resource, `${field}.resource`, {
+    requireProviderId: Boolean(createKind && mutation.status === 'succeeded'),
+    requireDurableWorkerId: createKind === 'worker' && mutation.status === 'succeeded',
+  });
   if (mutation.reason !== undefined) assertSafeText(mutation.reason, `${field}.reason`);
   if (mutation.recordedAt !== undefined) assertSafeText(mutation.recordedAt, `${field}.recordedAt`);
 }
@@ -141,7 +183,7 @@ function assertCandidateShape(candidate, ledger) {
   if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) throw new Error('ledger.candidate must be an object');
   assertOnlyKeys(candidate, CANDIDATE_KEYS, 'ledger.candidate');
   if (candidate.kind !== CANDIDATE_KIND || candidate.candidateVersion !== CONTRACT_VERSION) throw new Error('ledger.candidate kind or version is invalid');
-  if (candidate.transactionId !== ledger.transactionId || candidate.accountId !== ledger.account.accountId) throw new Error('ledger.candidate identity is invalid');
+  if (candidate.transactionId !== ledger.transactionId || candidate.accountId?.toLowerCase() !== ledger.account.accountId?.toLowerCase()) throw new Error('ledger.candidate identity is invalid');
   if (canonicalJson(candidate.manifest) !== canonicalJson(ledger.manifest)) throw new Error('ledger.candidate manifest is invalid');
   if (!candidate.resources || typeof candidate.resources !== 'object' || Array.isArray(candidate.resources)) throw new Error('ledger.candidate.resources is invalid');
   assertOnlyKeys(candidate.resources, new Set(['worker', 'd1', 'vectorize']), 'ledger.candidate.resources');
@@ -149,7 +191,7 @@ function assertCandidateShape(candidate, ledger) {
     const resource = candidate.resources[kind];
     if (!resource || typeof resource !== 'object' || Array.isArray(resource)) throw new Error(`ledger.candidate.resources.${kind} is invalid`);
     assertOnlyKeys(resource, CANDIDATE_RESOURCE_KEYS, `ledger.candidate.resources.${kind}`);
-    assertResourceShape(resource, `ledger.candidate.resources.${kind}`);
+    assertResourceShape(resource, `ledger.candidate.resources.${kind}`, { requireProviderId: true, requireDurableWorkerId: kind === 'worker' });
     if (!ledger.created[kind]) throw new Error(`ledger.candidate.resources.${kind} has no recorded resource`);
   }
   if (!ledger.deployment || ledger.deployment.state !== 'deployed') throw new Error('ledger.candidate deployment is not final');
@@ -181,14 +223,16 @@ function assertLedgerShape(ledger) {
     if (!ledger[key] || typeof ledger[key] !== 'object' || Array.isArray(ledger[key])) throw new Error(`ledger.${key} is invalid`);
   }
   assertOnlyKeys(ledger.account, new Set(['profile', 'accountId']), 'ledger.account');
+  assertSafeText(ledger.account.profile, 'ledger.account.profile');
+  if (typeof ledger.account.accountId !== 'string' || !/^[0-9a-f]{32}$/i.test(ledger.account.accountId)) throw new Error('ledger.account.accountId is invalid');
   assertOnlyKeys(ledger.preExisting, new Set(['worker', 'd1', 'vectorize']), 'ledger.preExisting');
   assertOnlyKeys(ledger.created, new Set(['worker', 'd1', 'vectorize']), 'ledger.created');
-  assertResourceShape(ledger.preExisting.worker, 'ledger.preExisting.worker');
-  assertResourceShape(ledger.created.worker, 'ledger.created.worker');
+  assertResourceShape(ledger.preExisting.worker, 'ledger.preExisting.worker', { allowNameWorkerId: true });
+  assertResourceShape(ledger.created.worker, 'ledger.created.worker', { requireProviderId: true, requireDurableWorkerId: true });
   for (const kind of ['d1', 'vectorize']) {
     if (!Array.isArray(ledger.preExisting[kind])) throw new Error(`ledger.preExisting.${kind} must be an array`);
     ledger.preExisting[kind].forEach((resource, index) => assertResourceShape(resource, `ledger.preExisting.${kind}[${index}]`));
-    assertResourceShape(ledger.created[kind], `ledger.created.${kind}`);
+    assertResourceShape(ledger.created[kind], `ledger.created.${kind}`, { requireProviderId: true });
   }
   if (!Array.isArray(ledger.mutations)) throw new Error('ledger.mutations must be an array');
   ledger.mutations.forEach((mutation, index) => assertMutationShape(mutation, `ledger.mutations[${index}]`));
@@ -216,8 +260,9 @@ function assertLedgerShape(ledger) {
   ledger.rollback.actions.forEach((action, index) => {
     assertOnlyKeys(action, ROLLBACK_ACTION_KEYS, `ledger.rollback.actions[${index}]`);
     assertSafeText(action.resource, `ledger.rollback.actions[${index}].resource`);
+    if (!RESOURCE_KINDS.has(action.resource)) throw new Error(`ledger.rollback.actions[${index}].resource is invalid`);
     if (action.name !== undefined) assertSafeText(action.name, `ledger.rollback.actions[${index}].name`);
-    if (action.providerId !== undefined) assertSafeText(action.providerId, `ledger.rollback.actions[${index}].providerId`);
+    if (action.providerId !== undefined) assertProviderId(action.providerId, `ledger.rollback.actions[${index}].providerId`, { worker: action.resource === 'worker' });
     assertSafeText(action.state, `ledger.rollback.actions[${index}].state`);
     if (action.reason !== undefined) assertSafeText(action.reason, `ledger.rollback.actions[${index}].reason`);
   });
@@ -267,7 +312,7 @@ export function createLedger({ transactionId, manifest, account, inventory, now 
     startedAt: timestamp,
     updatedAt: timestamp,
     state: 'planned',
-    account: { profile: account.profile, accountId: account.accountId },
+    account: { profile: account.profile, accountId: account.accountId.toLowerCase() },
     manifest: normalizedManifest,
     preExisting: clone(inventory || { worker: null, d1: [], vectorize: [] }),
     created: { worker: null, d1: null, vectorize: null },
@@ -290,7 +335,11 @@ export function recordMutation(ledger, mutation, now = new Date()) {
   assertIntegrity(ledger);
   assertNonsecret(mutation);
   const next = clone(ledger);
-  next.mutations.push({ ...clone(mutation), recordedAt: nowIso(now) });
+  next.mutations.push({
+    ...clone(mutation),
+    classification: mutation.classification || inferredMutationClassification(mutation.operation, mutation.status),
+    recordedAt: nowIso(now),
+  });
   next.updatedAt = nowIso(now);
   const signed = withIntegrity(next);
   assertLedgerShape(signed);

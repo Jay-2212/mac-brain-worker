@@ -46,6 +46,7 @@ function findNamed(resources, name) {
 
 function resourceMatches(current, expected) {
   if (!current || !expected) return false;
+  if (current.kind !== undefined && expected.kind !== undefined && current.kind !== expected.kind) return false;
   if (current.name !== expected.name || current.providerId !== expected.providerId) return false;
   if (expected.dimensions !== undefined && current.dimensions !== expected.dimensions) return false;
   if (expected.metric !== undefined && current.metric !== expected.metric) return false;
@@ -53,7 +54,9 @@ function resourceMatches(current, expected) {
 }
 
 function pendingCreateIntent(ledger, kind) {
-  return ledger.mutations.some((mutation) => mutation.operation === `create-${kind}` && mutation.status === 'started');
+  const mutations = ledger.mutations.filter((mutation) => mutation.operation === `create-${kind}`);
+  const latest = mutations.at(-1);
+  return latest?.status === 'started' || latest?.classification === 'ambiguous' || (latest?.status === 'blocked' && latest?.classification === 'ambiguous');
 }
 
 function pendingMutation(ledger, operation) {
@@ -83,7 +86,60 @@ function normalizeMigrationResult(result, manifest) {
 }
 
 function setMutation(ledger, operation, status, resource, clock, extra = {}) {
-  return recordMutation(ledger, { operation, status, ...(resource ? { resource: clone(resource) } : {}), ...extra }, now(clock));
+  const classification = extra.classification || inferredMutationClassification(operation, status);
+  return recordMutation(ledger, {
+    operation,
+    status,
+    classification,
+    ...(resource ? { resource: clone(resource) } : {}),
+    ...extra,
+  }, now(clock));
+}
+
+function inferredMutationClassification(operation, status) {
+  if (/^create-(worker|d1|vectorize)$/.test(operation)) {
+    if (status === 'started') return 'create_intent';
+    if (status === 'succeeded') return 'create_succeeded';
+    if (status === 'blocked') return 'ambiguous';
+    if (status === 'failed') return 'create_failed';
+  }
+  if (/^delete-(worker|d1|vectorize)$/.test(operation)) {
+    if (status === 'started') return 'delete_intent';
+    if (status === 'succeeded') return 'delete_succeeded';
+    if (status === 'blocked') return 'delete_blocked';
+    if (status === 'failed') return 'delete_failed';
+  }
+  return status;
+}
+
+function isAmbiguousCreateError(error) {
+  if (error?.ambiguous === true || error?.name === 'AbortError') return true;
+  return new Set([
+    'provider_timeout',
+    'provider_response_invalid',
+    'provider_identity_invalid',
+    'provider_command_failed',
+    'provider_network_error',
+    'operation_interrupted',
+  ]).has(error?.code);
+}
+
+function exactInspector(provider, kind) {
+  const method = {
+    worker: 'inspectWorkerByProviderId',
+    d1: 'inspectD1ByProviderId',
+    vectorize: 'inspectVectorizeByProviderId',
+  }[kind];
+  return typeof provider?.[method] === 'function' ? provider[method].bind(provider) : null;
+}
+
+function exactDeleter(provider, kind) {
+  const method = {
+    worker: 'deleteWorkerByProviderId',
+    d1: 'deleteD1ByProviderId',
+    vectorize: 'deleteVectorizeByProviderId',
+  }[kind];
+  return typeof provider?.[method] === 'function' ? provider[method].bind(provider) : null;
 }
 
 function materializedPlan(manifest, transactionId, ledger) {
@@ -182,7 +238,26 @@ async function ensureCapabilities(provider, manifest, operation, configPath) {
   return capabilities;
 }
 
-function checkCollisions({ inventory, plan, ledger }) {
+async function verifyRecordedResource({ provider, kind, resource, configPath }) {
+  const inspect = exactInspector(provider, kind);
+  if (!inspect) throw new ProvisioningError('provider_identity_read_unsupported', `resume-${kind}`);
+  let current;
+  try {
+    current = await inspect({
+      name: resource.name,
+      providerId: resource.providerId,
+      ...(kind === 'vectorize' ? { dimensions: resource.dimensions, metric: resource.metric } : {}),
+      configPath,
+    });
+  } catch (error) {
+    throw operationError(error, `resume-${kind}`);
+  }
+  if (!current) throw new ProvisioningError('recorded_resource_missing', `resume-${kind}`);
+  if (!resourceMatches(current, resource)) throw new ProvisioningError('resource_ownership_mismatch', `resume-${kind}`);
+  return current;
+}
+
+async function checkCollisions({ inventory, plan, ledger, provider, configPath }) {
   for (const kind of ['worker', 'd1', 'vectorize']) {
     const expected = plan[kind];
     const current = kind === 'worker'
@@ -190,27 +265,22 @@ function checkCollisions({ inventory, plan, ledger }) {
       : findNamed(inventory[kind], expected.name);
     const recorded = ledger.created[kind];
     if (recorded) {
-      if (current && !resourceMatches(current, recorded)) throw new ProvisioningError('resource_ownership_mismatch', `resume-${kind}`);
-      if (!current) throw new ProvisioningError('recorded_resource_missing', `resume-${kind}`);
+      await verifyRecordedResource({ provider, kind, resource: recorded, configPath });
       continue;
     }
-    if (current) {
-      if (pendingCreateIntent(ledger, kind)) throw new ProvisioningError('uncertain_resource_ownership', `resume-${kind}`);
-      throw new ProvisioningError('resource_name_collision', `inventory-${kind}`);
-    }
+    if (pendingCreateIntent(ledger, kind)) throw new ProvisioningError('uncertain_resource_ownership', `resume-${kind}`);
+    if (current) throw new ProvisioningError('resource_name_collision', `inventory-${kind}`);
   }
 }
 
 async function createResource({ kind, ledger, plan, inventory, provider, store, clock, operation, create }) {
   const recorded = ledger.created[kind];
   if (recorded) return { ledger, resource: recorded };
+  if (pendingCreateIntent(ledger, kind)) throw new ProvisioningError('uncertain_resource_ownership', `resume-${kind}`);
   const existing = kind === 'worker'
     ? inventory.worker?.name === plan[kind].name ? inventory.worker : null
     : findNamed(inventory[kind], plan[kind].name);
-  if (existing) {
-    if (pendingCreateIntent(ledger, kind)) throw new ProvisioningError('uncertain_resource_ownership', `resume-${kind}`);
-    throw new ProvisioningError('resource_name_collision', `inventory-${kind}`);
-  }
+  if (existing) throw new ProvisioningError('resource_name_collision', `inventory-${kind}`);
 
   let next = setMutation(ledger, `create-${kind}`, 'started', { name: plan[kind].name }, clock);
   next = updateLedger(next, { state: 'provisioning' }, now(clock));
@@ -219,12 +289,40 @@ async function createResource({ kind, ledger, plan, inventory, provider, store, 
   try {
     resource = await create();
   } catch (error) {
+    const ambiguous = isAmbiguousCreateError(error);
+    try {
+      next = setMutation(next, `create-${kind}`, ambiguous ? 'blocked' : 'failed', { name: plan[kind].name }, clock, {
+        classification: ambiguous ? 'ambiguous' : 'create_failed',
+        reason: ambiguous ? 'provider create outcome is unresolved' : 'provider rejected create before ownership was established',
+      });
+      await save(store, next);
+    } catch {
+      // The original durable create intent remains the only trustworthy state.
+    }
     throw operationError(error, operation);
   }
   if (!resource || resource.name !== plan[kind].name || typeof resource.providerId !== 'string' || resource.providerId.length === 0) {
+    try {
+      next = setMutation(next, `create-${kind}`, 'blocked', { name: plan[kind].name }, clock, {
+        classification: 'ambiguous',
+        reason: 'provider create response did not prove exact ownership',
+      });
+      await save(store, next);
+    } catch {
+      // Keep the durable started intent when the ambiguous marker cannot be saved.
+    }
     throw new ProvisioningError('provider_identity_invalid', operation);
   }
   if (kind === 'vectorize' && (resource.dimensions !== plan.vectorize.dimensions || resource.metric !== plan.vectorize.metric)) {
+    try {
+      next = setMutation(next, `create-${kind}`, 'blocked', { name: plan[kind].name }, clock, {
+        classification: 'ambiguous',
+        reason: 'provider create response immutable attributes were not exact',
+      });
+      await save(store, next);
+    } catch {
+      // Keep the durable started intent when the ambiguous marker cannot be saved.
+    }
     throw new ProvisioningError('provider_identity_invalid', operation);
   }
   const owned = { ...clone(resource), createdByTransaction: true };
@@ -264,14 +362,15 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
   if (expectedAccountId && identity.accountId.toLowerCase() !== expectedAccountId.toLowerCase()) throw new ProvisioningError('account_context_changed', 'identify');
   let ledger = existingLedger;
   if (ledger) {
-    if (ledger.account.accountId !== identity.accountId || ledger.account.profile !== identity.profile) throw new ProvisioningError('account_context_changed', 'resume');
+    if (ledger.account.accountId.toLowerCase() !== identity.accountId.toLowerCase() || ledger.account.profile !== identity.profile) throw new ProvisioningError('account_context_changed', 'resume');
   }
+  const accountId = identity.accountId.toLowerCase();
   const effectiveTransactionId = ledger?.transactionId || transactionId;
   if (typeof effectiveTransactionId !== 'string' || effectiveTransactionId.length === 0) throw new ProvisioningError('transaction_id_required', 'transaction');
   const generatedNames = materializeResourceNames(normalizedManifest, effectiveTransactionId);
   const bootstrap = renderBootstrapConfig({
     manifest: normalizedManifest,
-    accountId: identity.accountId,
+    accountId,
     workerName: ledger?.created.worker?.name || generatedNames.worker.name,
   });
   let runtimeBootstrapConfigPath = typeof bootstrapConfigPath === 'string' ? bootstrapConfigPath : undefined;
@@ -289,16 +388,22 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
   const inventory = await provider.inventory({ workerName: ledger?.created.worker?.name || generatedNames.worker.name, configPath: runtimeBootstrapConfigPath });
 
   if (!ledger) {
-    ledger = createLedger({ transactionId: effectiveTransactionId, manifest: normalizedManifest, account: identity, inventory, now: now(clock) });
+    ledger = createLedger({ transactionId: effectiveTransactionId, manifest: normalizedManifest, account: { ...identity, accountId }, inventory, now: now(clock) });
     await save(ledgerStore, ledger);
   } else {
-    checkCollisions({ inventory, plan: materializedPlan(normalizedManifest, effectiveTransactionId, ledger), ledger });
+    await checkCollisions({
+      inventory,
+      plan: materializedPlan(normalizedManifest, effectiveTransactionId, ledger),
+      ledger,
+      provider,
+      configPath: runtimeBootstrapConfigPath,
+    });
     ledger = updateLedger(ledger, { state: 'provisioning' }, now(clock));
     await save(ledgerStore, ledger);
   }
 
   let plan = materializedPlan(normalizedManifest, effectiveTransactionId, ledger);
-  checkCollisions({ inventory, plan, ledger });
+  await checkCollisions({ inventory, plan, ledger, provider, configPath: runtimeBootstrapConfigPath });
   let secretTransfer = null;
 
   if (typeof provider.reserveWorker !== 'function' || provider.atomicWorkerReservation !== true) throw new ProvisioningError('worker_reservation_unsupported', 'reserve-worker');
@@ -333,7 +438,7 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
   ledger = vectorResult.ledger;
   plan = materializedPlan(normalizedManifest, effectiveTransactionId, ledger);
 
-  const rendered = renderCandidateConfig({ manifest: normalizedManifest, accountId: identity.accountId, resources: plan });
+  const rendered = renderCandidateConfig({ manifest: normalizedManifest, accountId, resources: plan });
   const existingCandidate = ledger.candidate || null;
   let runtimeConfigPath = typeof configPath === 'string' ? configPath : undefined;
   if (typeof configPath === 'function') {
@@ -426,7 +531,7 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
       }
       if (!uploaded || uploaded.workerName !== plan.worker.name || !isWorkerVersionId(uploaded.versionId)) throw new ProvisioningError('provider_identity_invalid', 'upload-candidate');
       ledger = updateLedger(ledger, {
-        created: ledger.created.worker ? ledger.created : { ...ledger.created, worker: { ...plan.worker, createdByTransaction: true } },
+        created: ledger.created,
         secret: { name: normalizedManifest.worker.credentialSecretName, state: 'stored' },
         deployment: { workerName: plan.worker.name, versionId: uploaded.versionId, state: 'uploaded' },
       }, now(clock));
@@ -459,13 +564,13 @@ async function provisionInternalBody({ manifest, transactionId, expectedAccountI
   const candidate = existingCandidate || createCandidate({
     manifest: normalizedManifest,
     transactionId: effectiveTransactionId,
-    accountId: identity.accountId,
+    accountId,
     resources: plan,
     configDigest: rendered.digest,
     deployment,
   });
   verifyCandidate(candidate, {
-    accountId: identity.accountId,
+    accountId,
     transactionId: effectiveTransactionId,
     sourceDigest: normalizedManifest.artifact.sourceDigest,
     configDigest: rendered.digest,
@@ -525,8 +630,9 @@ export async function provision(options) {
   let trackedLedger = existingLedger;
   const trackedStore = options?.ledgerStore ? {
     async save(next) {
+      const result = await options.ledgerStore.save(next);
       trackedLedger = clone(next);
-      return options.ledgerStore.save(next);
+      return result;
     },
   } : options?.ledgerStore;
   try {
@@ -552,6 +658,40 @@ function rollbackAction(ledger, action, clock) {
   }, now(clock));
 }
 
+function preExistingResource(ledger, kind, owned) {
+  const resources = kind === 'worker'
+    ? [ledger.preExisting?.worker]
+    : ledger.preExisting?.[kind] || [];
+  return resources.find((resource) => resource && (
+    resource.name === owned.name || (resource.providerId && resource.providerId === owned.providerId)
+  )) || null;
+}
+
+function rollbackCompleted(ledger, kind) {
+  return ledger.rollback.actions.some((action) => action.resource === kind && ['deleted', 'already_absent'].includes(action.state));
+}
+
+function cleanupErrorIsInterrupted(error) {
+  return error?.name === 'AbortError' || ['provider_timeout', 'operation_interrupted'].includes(error?.code);
+}
+
+function rollbackActionFor(kind, owned, state, reason) {
+  return {
+    resource: kind,
+    name: owned?.name,
+    providerId: owned?.providerId,
+    state,
+    ...(reason ? { reason } : {}),
+  };
+}
+
+async function saveRollbackFailure({ ledger, kind, owned, state, rollbackState, reason, ledgerStore, clock }) {
+  let next = rollbackAction(ledger, rollbackActionFor(kind, owned, state, reason), clock);
+  next = updateLedger(next, { rollback: { ...next.rollback, state: rollbackState } }, now(clock));
+  await save(ledgerStore, next);
+  return next;
+}
+
 export async function rollback({ ledger, provider, ledgerStore, configPath, clock = () => new Date().toISOString() }) {
   if (!ledger || !provider || !ledgerStore) throw new Error('ledger, provider, and ledgerStore are required');
   try {
@@ -561,22 +701,13 @@ export async function rollback({ ledger, provider, ledgerStore, configPath, cloc
   }
   if (typeof provider.identify !== 'function') throw new ProvisioningError('provider_interface_invalid', 'rollback');
   const identity = await provider.identify();
-  if (identity?.accountId !== ledger.account.accountId || identity?.profile !== ledger.account.profile) {
+  if (identity?.accountId?.toLowerCase() !== ledger.account.accountId?.toLowerCase() || identity?.profile !== ledger.account.profile) {
     throw new ProvisioningError('account_context_changed', 'rollback');
   }
   if (ledger.rollback.state === 'rolled_back' || ledger.rollback.state === 'blocked') return ledger;
   let next = updateLedger(ledger, { rollback: { ...ledger.rollback, state: 'running' } }, now(clock));
   await save(ledgerStore, next);
   const workerName = next.created.worker?.name || materializeResourceNames(next.manifest, next.transactionId).worker.name;
-  let inventory;
-  try {
-    inventory = await provider.inventory({ workerName, configPath });
-  } catch {
-    next = updateLedger(next, { rollback: { ...next.rollback, state: 'failed' } }, now(clock));
-    await save(ledgerStore, next);
-    return next;
-  }
-
   if (!next.created.worker && pendingCreateIntent(next, 'worker')) {
     next = rollbackAction(next, { resource: 'worker', state: 'ownership_unproven', reason: 'create result was not durably recorded' }, clock);
     next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
@@ -584,7 +715,8 @@ export async function rollback({ ledger, provider, ledgerStore, configPath, cloc
     return next;
   }
 
-  for (const kind of ['vectorize', 'd1']) {
+  for (const kind of ['vectorize', 'd1', 'worker']) {
+    if (rollbackCompleted(next, kind)) continue;
     const owned = next.created[kind];
     if (!owned) {
       if (pendingCreateIntent(next, kind)) {
@@ -595,90 +727,137 @@ export async function rollback({ ledger, provider, ledgerStore, configPath, cloc
       }
       continue;
     }
-    if (owned.createdByTransaction !== true) continue;
-    if (findNamed(next.preExisting?.[kind], owned.name)) {
-      next = rollbackAction(next, { resource: kind, name: owned.name, state: 'pre_existing_resource' }, clock);
-      next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
-      await save(ledgerStore, next);
-      return next;
+    if (owned.createdByTransaction !== true) {
+      return saveRollbackFailure({ ledger: next, kind, owned, state: 'pre_existing_resource', rollbackState: 'blocked', ledgerStore, clock });
+    }
+    if (preExistingResource(next, kind, owned)) {
+      return saveRollbackFailure({ ledger: next, kind, owned, state: 'pre_existing_resource', rollbackState: 'blocked', ledgerStore, clock });
     }
     if (!hasSucceededCreation(next, kind, owned)) {
-      next = rollbackAction(next, { resource: kind, name: owned.name, state: 'ownership_unproven' }, clock);
-      next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
-      await save(ledgerStore, next);
-      return next;
+      return saveRollbackFailure({ ledger: next, kind, owned, state: 'ownership_unproven', rollbackState: 'blocked', ledgerStore, clock });
     }
-    const current = findNamed(inventory[kind], owned.name);
-    const sameProviderId = (inventory[kind] || []).find((resource) => resource?.providerId === owned.providerId);
-    if (!current && sameProviderId) {
-      next = rollbackAction(next, { resource: kind, name: owned.name, providerId: owned.providerId, state: 'ownership_mismatch' }, clock);
-      next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
-      await save(ledgerStore, next);
-      return next;
+
+    const inspect = exactInspector(provider, kind);
+    const deleteByProviderId = exactDeleter(provider, kind);
+    if (!inspect) {
+      return saveRollbackFailure({
+        ledger: next,
+        kind,
+        owned,
+        state: 'inspect_unsupported',
+        rollbackState: 'blocked',
+        reason: 'provider does not expose an exact provider-ID read operation',
+        ledgerStore,
+        clock,
+      });
     }
-    if (!current) {
-      next = rollbackAction(next, { resource: kind, name: owned.name, state: 'already_absent' }, clock);
-      await save(ledgerStore, next);
-      continue;
-    }
-    if (!resourceMatches(current, owned)) {
-      next = rollbackAction(next, { resource: kind, name: owned.name, state: 'ownership_mismatch' }, clock);
-      next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
-      await save(ledgerStore, next);
-      return next;
-    }
-    const deleteByProviderId = kind === 'vectorize'
-      ? provider.deleteVectorizeByProviderId
-      : provider.deleteD1ByProviderId;
-    if (typeof deleteByProviderId !== 'function') {
-      next = rollbackAction(next, {
-        resource: kind,
-        name: owned.name,
-        providerId: owned.providerId,
-        state: 'delete_unsupported',
-        reason: 'provider does not expose an atomic provider-ID delete operation',
-      }, clock);
-      next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
-      await save(ledgerStore, next);
-      return next;
-    }
+    let current;
     try {
-      await deleteByProviderId.call(provider, {
+      current = await inspect({
         name: owned.name,
         providerId: owned.providerId,
         ...(kind === 'vectorize' ? { dimensions: owned.dimensions, metric: owned.metric } : {}),
         configPath,
       });
-      inventory = await provider.inventory({ workerName, configPath });
-      const sameName = findNamed(inventory[kind], owned.name);
-      const sameProviderId = (inventory[kind] || []).find((resource) => resource?.providerId === owned.providerId);
-      if (sameName || sameProviderId) {
-        next = rollbackAction(next, { resource: kind, name: owned.name, providerId: owned.providerId, state: 'delete_unverified' }, clock);
-        next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
-        await save(ledgerStore, next);
-        return next;
+    } catch (error) {
+      if (error?.code === 'provider_not_found') current = null;
+      else {
+        return saveRollbackFailure({ ledger: next, kind, owned, state: 'inspect_failed', rollbackState: 'failed', ledgerStore, clock });
       }
-      next = rollbackAction(next, { resource: kind, name: owned.name, providerId: owned.providerId, state: 'deleted' }, clock);
-      await save(ledgerStore, next);
-    } catch {
-      next = rollbackAction(next, { resource: kind, name: owned.name, state: 'delete_failed' }, clock);
-      next = updateLedger(next, { rollback: { ...next.rollback, state: 'failed' } }, now(clock));
-      await save(ledgerStore, next);
-      return next;
     }
+
+    if (current && !resourceMatches(current, owned)) {
+      return saveRollbackFailure({ ledger: next, kind, owned, state: 'ownership_mismatch', rollbackState: 'blocked', ledgerStore, clock });
+    }
+
+    if (!current) {
+      if (typeof provider.inventory === 'function') {
+        let inventory;
+        try {
+          inventory = await provider.inventory({ workerName, configPath });
+        } catch {
+          return saveRollbackFailure({ ledger: next, kind, owned, state: 'absence_unverified', rollbackState: 'failed', ledgerStore, clock });
+        }
+        const inventoryResources = kind === 'worker' ? (inventory.worker ? [inventory.worker] : []) : (inventory[kind] || []);
+        if (inventoryResources.some((resource) => resource?.name === owned.name || resource?.providerId === owned.providerId)) {
+          return saveRollbackFailure({ ledger: next, kind, owned, state: 'ownership_mismatch', rollbackState: 'blocked', ledgerStore, clock });
+        }
+      }
+      next = setMutation(next, `delete-${kind}`, 'succeeded', owned, clock, {
+        classification: 'delete_absent',
+        reason: 'exact provider identity is already absent',
+      });
+      next = rollbackAction(next, rollbackActionFor(kind, owned, 'already_absent'), clock);
+      await save(ledgerStore, next);
+      continue;
+    }
+
+    if (!deleteByProviderId) {
+      return saveRollbackFailure({
+        ledger: next,
+        kind,
+        owned,
+        state: 'delete_unsupported',
+        rollbackState: 'blocked',
+        reason: 'provider does not expose an atomic provider-ID delete operation',
+        ledgerStore,
+        clock,
+      });
+    }
+
+    next = setMutation(next, `delete-${kind}`, 'started', owned, clock, { classification: 'delete_intent' });
+    await save(ledgerStore, next);
+    let deleteError = null;
+    try {
+      await deleteByProviderId({
+        name: owned.name,
+        providerId: owned.providerId,
+        ...(kind === 'vectorize' ? { dimensions: owned.dimensions, metric: owned.metric } : {}),
+        configPath,
+      });
+    } catch (error) {
+      deleteError = error;
+    }
+
+    let after;
+    try {
+      after = await inspect({
+        name: owned.name,
+        providerId: owned.providerId,
+        ...(kind === 'vectorize' ? { dimensions: owned.dimensions, metric: owned.metric } : {}),
+        configPath,
+      });
+    } catch (error) {
+      if (error?.code === 'provider_not_found') after = null;
+      else {
+        const state = deleteError && cleanupErrorIsInterrupted(deleteError) ? 'delete_interrupted' : 'delete_unverified';
+        next = setMutation(next, `delete-${kind}`, 'failed', owned, clock, { classification: state, reason: 'post-delete exact read was not available' });
+        return saveRollbackFailure({ ledger: next, kind, owned, state, rollbackState: 'failed', ledgerStore, clock });
+      }
+    }
+
+    if (deleteError) {
+      const state = cleanupErrorIsInterrupted(deleteError) ? 'delete_interrupted' : 'delete_failed';
+      next = setMutation(next, `delete-${kind}`, 'failed', owned, clock, {
+        classification: state,
+        reason: 'provider cleanup outcome was not acknowledged',
+      });
+      return saveRollbackFailure({ ledger: next, kind, owned, state, rollbackState: 'failed', ledgerStore, clock });
+    }
+
+    if (after) {
+      next = setMutation(next, `delete-${kind}`, 'blocked', owned, clock, {
+        classification: 'delete_unverified',
+        reason: resourceMatches(after, owned) ? 'exact provider identity remains present' : 'provider identity changed during cleanup',
+      });
+      return saveRollbackFailure({ ledger: next, kind, owned, state: 'delete_unverified', rollbackState: 'blocked', ledgerStore, clock });
+    }
+
+    next = setMutation(next, `delete-${kind}`, 'succeeded', owned, clock, { classification: 'delete_succeeded' });
+    next = rollbackAction(next, rollbackActionFor(kind, owned, 'deleted'), clock);
+    await save(ledgerStore, next);
   }
 
-  if (next.created.worker?.createdByTransaction === true) {
-    next = rollbackAction(next, {
-      resource: 'worker',
-      name: next.created.worker.name,
-      state: 'ownership_unproven',
-      reason: 'Worker cleanup requires an explicit operator action and is not verified here',
-    }, clock);
-    next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
-    await save(ledgerStore, next);
-    return next;
-  }
   next = updateLedger(next, { state: 'rolled_back', rollback: { ...next.rollback, state: 'rolled_back' } }, now(clock));
   await save(ledgerStore, next);
   return next;
