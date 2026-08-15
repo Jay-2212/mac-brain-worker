@@ -352,7 +352,7 @@ async function withProbeTimeout(operation, timeoutMs, parentSignal) {
   }
 }
 
-async function retryPendingProbeCleanup(client, stateStore, signal) {
+async function retryPendingProbeCleanup(client, stateStore, signal, cleanupTimeoutMs) {
   let state;
   try {
     state = await stateStore.read();
@@ -368,7 +368,7 @@ async function retryPendingProbeCleanup(client, stateStore, signal) {
   for (const [sourceId] of pending) {
     if (signal?.aborted) return { ok: false, code: 'cancelled', sourceId };
     try {
-      const response = await client.deleteSource(signal ? { sourceId, signal } : { sourceId });
+      const response = await withProbeTimeout((cleanupSignal) => client.deleteSource({ sourceId, signal: cleanupSignal }), cleanupTimeoutMs, signal);
       if (!acknowledged(response)) return { ok: false, code: 'cleanup_required', sourceId };
     } catch {
       return { ok: false, code: 'cleanup_required', sourceId };
@@ -388,7 +388,8 @@ async function retryPendingProbeCleanup(client, stateStore, signal) {
 async function probe(request, dependencies) {
   const client = clientFor(request, dependencies);
   const stateStore = stateStoreFor(request, dependencies);
-  const pending = await retryPendingProbeCleanup(client, stateStore, dependencies.signal);
+  const cleanupTimeoutMs = boundedProbeTimeout(dependencies.probeCleanupTimeoutMs, DEFAULT_PROBE_CLEANUP_TIMEOUT_MS);
+  const pending = await retryPendingProbeCleanup(client, stateStore, dependencies.signal, cleanupTimeoutMs);
   if (!pending.ok) {
     return {
       control_version: CONTROL_PROTOCOL_VERSION,
@@ -415,7 +416,6 @@ async function probe(request, dependencies) {
     };
   }
   const primaryTimeoutMs = boundedProbeTimeout(dependencies.probeTimeoutMs, DEFAULT_PROBE_TIMEOUT_MS);
-  const cleanupTimeoutMs = boundedProbeTimeout(dependencies.probeCleanupTimeoutMs, DEFAULT_PROBE_CLEANUP_TIMEOUT_MS);
   const primaryDeadline = Date.now() + primaryTimeoutMs;
   const runPrimary = (operation) => {
     const remaining = primaryDeadline - Date.now();

@@ -198,6 +198,37 @@ describe('Meridian control protocol', () => {
     expect((await store.read()).sources['probe-persisted-cleanup']).toBeUndefined();
   });
 
+  it('bounds a retry of a persisted probe cleanup record', async () => {
+    const store = createMemoryStateStore({
+      version: 2,
+      sources: {
+        'probe-pending': {
+          relative_path: 'meridian-probe-cleanup',
+          content_hash: HASH,
+          generation: GENERATION,
+          status: 'active',
+          scope_id: 'probe-cleanup-v1',
+          scope_identity: 'probe-cleanup-v1',
+          root_identity: 'probe-cleanup-v1',
+        },
+      },
+    });
+    const result = await Promise.race([
+      dispatchControl({ control_version: '1.0.0', action: 'probe' }, {
+        stateStore: store,
+        client: { deleteSource: async () => new Promise(() => {}) },
+        probeCleanupTimeoutMs: 20,
+      }),
+      new Promise((resolve) => setTimeout(() => resolve({ status: 'timed_out' }), 100)),
+    ]);
+    expect(result).toMatchObject({
+      status: 'cleanup_required',
+      code: 'cleanup_required',
+      cleanup_source_id: 'probe-pending',
+      exit_code: 2,
+    });
+  });
+
   it('deletes only one configured scope and persists acknowledged removals', async () => {
     const store = stateStore({ 'remote-a': 'scope-a', 'remote-b': 'scope-b' });
     const deleted = [];
