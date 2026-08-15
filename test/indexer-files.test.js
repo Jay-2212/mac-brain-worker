@@ -7,6 +7,7 @@ import {
   chunkText,
   discoverFiles,
   readIndexableFile,
+  scopeIdentityFor,
 } from '../src/indexer/files.js';
 
 const roots = [];
@@ -86,5 +87,43 @@ describe('Meridian indexer local file layer', () => {
     expect(files).toEqual([expect.objectContaining({ kind: 'skip', relativePath: 'gone.md' })]);
     expect(files.scan).toMatchObject({ complete: false, uncertain: true });
     expect(files.scan.reasons).toContain('selection_unavailable');
+  });
+
+  it('observes special filesystem entries as unsupported', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    const special = {
+      name: 'socket.data',
+      isSymbolicLink: () => false,
+      isDirectory: () => false,
+      isFile: () => false,
+    };
+    const files = await discoverFiles({
+      rootPath: root,
+      paths: ['entries'],
+      fsImpl: {
+        lstat: async (path) => {
+          if (path === join(root, 'entries')) return { isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false };
+          return { isDirectory: () => false, isFile: () => false, isSymbolicLink: () => false };
+        },
+        readdir: async () => [special],
+      },
+    });
+    expect(files).toEqual([expect.objectContaining({ kind: 'skip', relativePath: 'entries/socket.data', skip: { code: 'unsupported' } })]);
+    expect(files.scan.observedPaths).toContain('entries/socket.data');
+    expect(files.scan.complete).toBe(true);
+  });
+
+  it('marks a symlink root identity as unverified', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    const identity = await scopeIdentityFor({
+      rootPath: root,
+      sourceId: 'scope-001',
+      fsImpl: {
+        lstat: async () => ({ dev: 1, ino: 2, isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false }),
+      },
+    });
+    expect(identity.identityKnown).toBe(false);
   });
 });

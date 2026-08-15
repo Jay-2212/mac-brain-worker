@@ -221,13 +221,29 @@ async function reconcileMissingSources({ state, source, scope, scan, client, sta
       emit(emitFn, { type: 'source_delete_failed', sourceId, relativePath: record.relative_path, code: 'remote_failed' });
       return { state: nextState, blocked: true };
     }
+    let acknowledgement;
     try {
-      const acknowledgement = await client.deleteSource({ sourceId });
-      if (!positiveDeleteAcknowledgement(acknowledgement)) throw new IndexerRunError('remote_failed');
+      acknowledgement = await client.deleteSource(signal ? { sourceId, signal } : { sourceId });
     } catch (error) {
+      if (cancelled(signal)) {
+        counts.reconciliation_skipped += 1;
+        emit(emitFn, { type: 'reconciliation_skipped', sourceId: scopeId, code: 'cancelled' });
+        return { state: nextState, blocked: false, cancelled: true };
+      }
       counts.delete_failed += 1;
       counts.reconciliation_required += 1;
       emit(emitFn, { type: 'source_delete_failed', sourceId, relativePath: record.relative_path, code: safeReconciliationCode(error) });
+      continue;
+    }
+    if (cancelled(signal)) {
+      counts.reconciliation_skipped += 1;
+      emit(emitFn, { type: 'reconciliation_skipped', sourceId: scopeId, code: 'cancelled' });
+      return { state: nextState, blocked: false, cancelled: true };
+    }
+    if (!positiveDeleteAcknowledgement(acknowledgement)) {
+      counts.delete_failed += 1;
+      counts.reconciliation_required += 1;
+      emit(emitFn, { type: 'source_delete_failed', sourceId, relativePath: record.relative_path, code: 'remote_failed' });
       continue;
     }
     const candidateState = clone(nextState);

@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -393,5 +393,52 @@ describe('Meridian one-shot indexer runner', () => {
     expect(result.counts.reconciliation_skipped).toBe(1);
     expect(client.calls).toEqual([]);
     expect((await state.read()).sources[derivedSourceId('scope-001', 'notes/incomplete.md')]).toBeDefined();
+  });
+
+  it('does not reconcile across a root symlink target replacement', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    const firstTarget = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    const secondTarget = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(parent, firstTarget, secondTarget);
+    const linkedRoot = join(parent, 'selected-root');
+    await mkdir(join(firstTarget, 'notes'), { recursive: true });
+    await mkdir(join(secondTarget, 'notes'), { recursive: true });
+    await writeFile(join(firstTarget, 'notes/old.md'), 'old target');
+    await symlink(firstTarget, linkedRoot);
+    const state = createMemoryStateStore();
+    await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: linkedRoot, paths: ['notes'] }], client: fakeClient(), stateStore: state });
+
+    await unlink(linkedRoot);
+    await symlink(secondTarget, linkedRoot);
+    const client = fakeClient();
+    const result = await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: linkedRoot, paths: ['notes'] }], client, stateStore: state });
+    expect(result.counts.deleted).toBe(0);
+    expect(client.calls.some(([name]) => name === 'deleteSource')).toBe(false);
+    expect((await state.read()).sources[derivedSourceId('scope-001', 'notes/old.md')]).toBeDefined();
+  });
+
+  it('cancels safely when an in-flight remote delete resolves after abort', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    await mkdir(join(root, 'notes'), { recursive: true });
+    await writeFile(join(root, 'notes/inflight.md'), 'in flight');
+    const state = createMemoryStateStore();
+    await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }], client: fakeClient(), stateStore: state });
+    await rm(join(root, 'notes/inflight.md'));
+
+    const controller = new AbortController();
+    const client = fakeClient();
+    client.deleteSource = async (payload) => {
+      client.calls.push(['deleteSource', payload]);
+      await new Promise((resolve) => setTimeout(() => {
+        controller.abort();
+        resolve();
+      }, 5));
+      return { ok: true };
+    };
+    const result = await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }], client, stateStore: state, signal: controller.signal });
+    expect(result.status).toBe('cancelled');
+    expect(client.calls).toHaveLength(1);
+    expect((await state.read()).sources[derivedSourceId('scope-001', 'notes/inflight.md')]).toBeDefined();
   });
 });

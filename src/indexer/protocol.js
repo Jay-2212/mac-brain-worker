@@ -211,7 +211,7 @@ export function validateProgressEvent(input) {
     if (BASE_COUNT_KEYS.some((key) => !Object.hasOwn(value.counts, key)) || Object.keys(value.counts).some((key) => !COUNT_KEYS.includes(key)) || COUNT_KEYS.some((key) => Object.hasOwn(value.counts, key) && (!Number.isSafeInteger(value.counts[key]) || value.counts[key] < 0 || value.counts[key] > MAX_PROGRESS_COUNT))) invalid('progress counts are invalid');
     const fileOutcomes = value.counts.unchanged + value.counts.committed + value.counts.skipped + value.counts.failed + value.counts.cancelled;
     const reconciliationCapacity = value.counts.discovered + (value.counts.delete_failed || 0) + (value.counts.reconciliation_skipped || 0);
-    if (fileOutcomes > value.counts.discovered || value.counts.reconciliation_required > reconciliationCapacity) invalid('progress counts are inconsistent');
+    if (fileOutcomes > value.counts.discovered + (value.counts.reconciliation_skipped || 0) || value.counts.reconciliation_required > reconciliationCapacity) invalid('progress counts are inconsistent');
   }
   if (value.type === 'chunk_uploaded' && value.uploaded_chunks > value.total_chunks) invalid('uploaded chunk count exceeds total');
   safeJsonCheck(value);

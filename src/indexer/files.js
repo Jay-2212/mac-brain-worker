@@ -107,6 +107,9 @@ async function walk(rootPath, currentPath, fsImpl, output, scan) {
     } else if (entry.isFile()) {
       output.push({ kind: 'file', absolutePath: child, relativePath: childRelativePath });
       observe(scan, childRelativePath);
+    } else {
+      output.push(skip(childRelativePath, 'unsupported'));
+      observe(scan, childRelativePath);
     }
   }
 }
@@ -146,6 +149,9 @@ export async function discoverFiles({ rootPath, paths, fsImpl = DEFAULT_FS } = {
     } else if (info.isFile()) {
       output.push({ kind: 'file', absolutePath: candidate, relativePath: candidateRelativePath });
       observe(scan, candidateRelativePath);
+    } else {
+      output.push(skip(candidateRelativePath, 'unsupported'));
+      observe(scan, candidateRelativePath);
     }
   }
   return attachScanMetadata(output, scan);
@@ -160,6 +166,9 @@ export async function scopeIdentityFor({ rootPath, sourceId, fsImpl = DEFAULT_FS
   try {
     info = await fsImpl.lstat(root);
   } catch {
+    return { rootIdentity: null, scopeIdentity: null, identityKnown: false };
+  }
+  if (typeof info?.isSymbolicLink !== 'function' || typeof info?.isDirectory !== 'function' || info.isSymbolicLink() || !info.isDirectory()) {
     return { rootIdentity: null, scopeIdentity: null, identityKnown: false };
   }
   const device = typeof info?.dev === 'bigint' ? info.dev.toString() : Number.isSafeInteger(info?.dev) && info.dev >= 0 ? String(info.dev) : null;

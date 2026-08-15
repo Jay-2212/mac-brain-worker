@@ -35,13 +35,14 @@ export function createCoreClient({ baseUrl: rawBaseUrl, token, fetchImpl = globa
   if (typeof token !== 'string' || token.length === 0) throw new IndexerRemoteError('core_token_missing');
   if (typeof fetchImpl !== 'function') throw new IndexerRemoteError('fetch_unavailable');
 
-  async function post(path, body) {
+  async function post(path, body, signal) {
     let response;
     try {
       response = await fetchImpl(new URL(path, root), {
         method: 'POST',
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify(body),
+        ...(signal ? { signal } : {}),
       });
     } catch {
       throw new IndexerRemoteError('remote_unavailable');
@@ -57,7 +58,7 @@ export function createCoreClient({ baseUrl: rawBaseUrl, token, fetchImpl = globa
     commit: (input) => post(CORE_ENDPOINTS.reconcile, createCommitRequest(input)),
     cancel: (input) => post(CORE_ENDPOINTS.reconcile, createCancelRequest(input)),
     search: (input) => post(CORE_ENDPOINTS.search, createSearchRequest(input)),
-    deleteSource: (input) => post(CORE_ENDPOINTS.deleteSource, createDeleteSourceRequest(input)),
+    deleteSource: (input) => post(CORE_ENDPOINTS.deleteSource, createDeleteSourceRequest(input), input?.signal),
     cleanup: (input) => post(CORE_ENDPOINTS.cleanup, createCleanupRequest(input)),
   });
 }
