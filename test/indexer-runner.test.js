@@ -341,4 +341,57 @@ describe('Meridian one-shot indexer runner', () => {
     expect(result.counts.delete_failed).toBe(1);
     expect((await state.read()).sources[derivedSourceId('scope-001', 'notes/unacknowledged.md')]).toBeDefined();
   });
+
+  it('emits a bounded result when an explicitly selected file disappears', async () => {
+    const root = await fixture('selected file');
+    const state = createMemoryStateStore();
+    await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes.md'] }], client: fakeClient(), stateStore: state });
+    await rm(join(root, 'notes.md'));
+
+    const events = [];
+    const result = await runOnce({
+      sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes.md'] }],
+      client: fakeClient(),
+      stateStore: state,
+      emit: (event) => events.push(event),
+    });
+    expect(result.status).toBe('completed');
+    expect(result.counts.reconciliation_skipped).toBe(1);
+    expect(events.at(-1)).toMatchObject({ type: 'run_finished', status: 'completed' });
+    expect((await state.read()).sources[derivedSourceId('scope-001', 'notes.md')]).toBeDefined();
+  });
+
+  it('does not reconcile when root identity metadata is incomplete', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'meridian-indexer-'));
+    roots.push(root);
+    await mkdir(join(root, 'notes'), { recursive: true });
+    await writeFile(join(root, 'notes/incomplete.md'), 'incomplete');
+    const state = createMemoryStateStore();
+    await runOnce({ sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }], client: fakeClient(), stateStore: state });
+    await rm(join(root, 'notes/incomplete.md'));
+
+    let lstatCalls = 0;
+    const client = fakeClient();
+    const result = await runOnce({
+      sources: [{ sourceId: 'scope-001', rootPath: root, paths: ['notes'] }],
+      client,
+      stateStore: state,
+      fileSystem: {
+        lstat: async (path) => {
+          lstatCalls += 1;
+          return {
+            ...(lstatCalls === 1 ? {} : { dev: 1, ino: 2 }),
+            isDirectory: () => path === join(root, 'notes'),
+            isFile: () => false,
+            isSymbolicLink: () => false,
+          };
+        },
+        readdir: async () => [],
+      },
+    });
+    expect(result.counts.deleted).toBe(0);
+    expect(result.counts.reconciliation_skipped).toBe(1);
+    expect(client.calls).toEqual([]);
+    expect((await state.read()).sources[derivedSourceId('scope-001', 'notes/incomplete.md')]).toBeDefined();
+  });
 });

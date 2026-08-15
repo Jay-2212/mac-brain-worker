@@ -162,7 +162,10 @@ export async function scopeIdentityFor({ rootPath, sourceId, fsImpl = DEFAULT_FS
   } catch {
     return { rootIdentity: null, scopeIdentity: null, identityKnown: false };
   }
-  const rootIdentity = `r-${createHash('sha256').update(`${root}\u0000${String(info?.dev ?? 'unknown')}\u0000${String(info?.ino ?? 'unknown')}`, 'utf8').digest('hex')}`;
+  const device = typeof info?.dev === 'bigint' ? info.dev.toString() : Number.isSafeInteger(info?.dev) && info.dev >= 0 ? String(info.dev) : null;
+  const inode = typeof info?.ino === 'bigint' ? info.ino.toString() : Number.isSafeInteger(info?.ino) && info.ino >= 0 ? String(info.ino) : null;
+  if (device === null || inode === null) return { rootIdentity: null, scopeIdentity: null, identityKnown: false };
+  const rootIdentity = `r-${createHash('sha256').update(`${root}\u0000${device}\u0000${inode}`, 'utf8').digest('hex')}`;
   const scopeIdentity = `s-${createHash('sha256').update(`${sourceId}\u0000${rootIdentity}`, 'utf8').digest('hex')}`;
   return { rootIdentity, scopeIdentity, identityKnown: true };
 }

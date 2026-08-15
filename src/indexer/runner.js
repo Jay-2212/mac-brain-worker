@@ -195,7 +195,7 @@ async function reconcileMissingSources({ state, source, scope, scan, client, sta
     emit(emitFn, {
       type: 'reconciliation_skipped',
       sourceId: scopeId,
-      code: scan?.reasons?.[0] || 'incomplete_scan',
+      code: publicReconciliationReason(scan?.reasons?.[0] || 'incomplete_scan'),
     });
     return { state, blocked: false };
   }
@@ -288,6 +288,10 @@ function positiveDeleteAcknowledgement(value) {
   if (value === true || value?.ok === true) return true;
   const status = Number(value?.status);
   return Number.isInteger(status) && status >= 200 && status < 300;
+}
+
+function publicReconciliationReason(reason) {
+  return reason === 'selection_unavailable' ? 'unavailable' : reason;
 }
 
 export async function runOnce({
