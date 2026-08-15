@@ -48,6 +48,7 @@ const SAFE_TEXT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._:#%+@-]{0,191}$/;
 const SAFE_RELATIVE_PATH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,191}$/;
 const SAFE_PROVIDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const WORKER_PROVIDER_ID_PATTERN = /^[0-9a-f]{32}$/i;
+const VECTORIZE_METRICS = new Set(['cosine', 'euclidean', 'dot-product']);
 const MUTATION_CLASSIFICATION_PATTERN = /^[a-z][a-z0-9_.:-]{0,63}$/i;
 const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const MAX_MUTATIONS = 128;
@@ -113,7 +114,13 @@ function assertProviderId(value, field, { worker = false } = {}) {
   if (worker && !WORKER_PROVIDER_ID_PATTERN.test(value)) throw new Error(`${field} is not a durable Worker provider identity`);
 }
 
-function assertResourceShape(resource, field, { requireProviderId = false, allowNameWorkerId = false, requireDurableWorkerId = false } = {}) {
+function assertResourceShape(resource, field, {
+  requireProviderId = false,
+  allowNameWorkerId = false,
+  requireDurableWorkerId = false,
+  requireCompleteIdentity = false,
+  requireTransactionOwnership = false,
+} = {}) {
   if (resource === null || resource === undefined) return;
   if (!resource || typeof resource !== 'object' || Array.isArray(resource)) throw new Error(`${field} must be an object`);
   assertOnlyKeys(resource, RESOURCE_KEYS, field);
@@ -122,6 +129,16 @@ function assertResourceShape(resource, field, { requireProviderId = false, allow
     if (resource[key] !== undefined) assertSafeText(resource[key], `${field}.${key}`);
   }
   if (requireProviderId && typeof resource.providerId !== 'string') throw new Error(`${field}.providerId is required for durable ownership`);
+  if (requireCompleteIdentity) {
+    if (!RESOURCE_KINDS.has(resource.kind)) throw new Error(`${field}.kind is required for durable ownership`);
+    if (typeof resource.name !== 'string') throw new Error(`${field}.name is required for durable ownership`);
+    if (typeof resource.providerId !== 'string') throw new Error(`${field}.providerId is required for durable ownership`);
+    if (requireTransactionOwnership && resource.createdByTransaction !== true) throw new Error(`${field}.createdByTransaction is required for durable ownership`);
+    if (resource.kind === 'vectorize') {
+      if (!Number.isInteger(resource.dimensions) || resource.dimensions < 1) throw new Error(`${field}.dimensions is required for durable ownership`);
+      if (!VECTORIZE_METRICS.has(resource.metric)) throw new Error(`${field}.metric is required and invalid for durable ownership`);
+    }
+  }
   if (resource.providerId !== undefined) {
     assertProviderId(resource.providerId, `${field}.providerId`, {
       worker: requireDurableWorkerId || (resource.kind === 'worker' && !(allowNameWorkerId && resource.providerId === resource.name)),
@@ -129,6 +146,7 @@ function assertResourceShape(resource, field, { requireProviderId = false, allow
   }
   if (resource.createdByTransaction !== undefined && typeof resource.createdByTransaction !== 'boolean') throw new Error(`${field}.createdByTransaction is invalid`);
   if (resource.dimensions !== undefined && (!Number.isInteger(resource.dimensions) || resource.dimensions < 1)) throw new Error(`${field}.dimensions is invalid`);
+  if (resource.kind === 'vectorize' && resource.metric !== undefined && !VECTORIZE_METRICS.has(resource.metric)) throw new Error(`${field}.metric is invalid`);
 }
 
 function inferredMutationClassification(operation, status) {
@@ -175,9 +193,14 @@ function assertMutationShape(mutation, field = 'mutation') {
   if (deleteKind && mutation.status === 'succeeded' && typeof mutation.resource.name !== 'string') {
     throw new Error(`${field}.resource.name is required for a successful delete`);
   }
+  if ((createKind || deleteKind) && mutation.status === 'succeeded' && mutation.resource.createdByTransaction !== true) {
+    throw new Error(`${field}.resource must be transaction-owned`);
+  }
   assertResourceShape(mutation.resource, `${field}.resource`, {
     requireProviderId: Boolean((createKind || deleteKind) && mutation.status === 'succeeded'),
     requireDurableWorkerId: (createKind === 'worker' || deleteKind === 'worker') && mutation.status === 'succeeded',
+    requireCompleteIdentity: Boolean((createKind || deleteKind) && mutation.status === 'succeeded'),
+    requireTransactionOwnership: Boolean((createKind || deleteKind) && mutation.status === 'succeeded'),
   });
   if (mutation.reason !== undefined) assertSafeText(mutation.reason, `${field}.reason`);
   if (mutation.recordedAt !== undefined) assertBoundedIsoTimestamp(mutation.recordedAt, `${field}.recordedAt`);
@@ -262,7 +285,12 @@ function assertCandidateShape(candidate, ledger) {
     const resource = candidate.resources[kind];
     if (!resource || typeof resource !== 'object' || Array.isArray(resource)) throw new Error(`ledger.candidate.resources.${kind} is invalid`);
     assertOnlyKeys(resource, CANDIDATE_RESOURCE_KEYS, `ledger.candidate.resources.${kind}`);
-    assertResourceShape(resource, `ledger.candidate.resources.${kind}`, { requireProviderId: true, requireDurableWorkerId: kind === 'worker' });
+    assertResourceShape(resource, `ledger.candidate.resources.${kind}`, {
+      requireProviderId: true,
+      requireDurableWorkerId: kind === 'worker',
+      requireCompleteIdentity: true,
+      requireTransactionOwnership: true,
+    });
     if (!ledger.created[kind]) throw new Error(`ledger.candidate.resources.${kind} has no recorded resource`);
   }
   if (!ledger.deployment || ledger.deployment.state !== 'deployed') throw new Error('ledger.candidate deployment is not final');
@@ -303,11 +331,20 @@ function assertLedgerShape(ledger) {
   assertOnlyKeys(ledger.preExisting, new Set(['worker', 'd1', 'vectorize']), 'ledger.preExisting');
   assertOnlyKeys(ledger.created, new Set(['worker', 'd1', 'vectorize']), 'ledger.created');
   assertResourceShape(ledger.preExisting.worker, 'ledger.preExisting.worker', { allowNameWorkerId: true });
-  assertResourceShape(ledger.created.worker, 'ledger.created.worker', { requireProviderId: true, requireDurableWorkerId: true });
+  assertResourceShape(ledger.created.worker, 'ledger.created.worker', {
+    requireProviderId: true,
+    requireDurableWorkerId: true,
+    requireCompleteIdentity: true,
+    requireTransactionOwnership: true,
+  });
   for (const kind of ['d1', 'vectorize']) {
     if (!Array.isArray(ledger.preExisting[kind])) throw new Error(`ledger.preExisting.${kind} must be an array`);
     ledger.preExisting[kind].forEach((resource, index) => assertResourceShape(resource, `ledger.preExisting.${kind}[${index}]`));
-    assertResourceShape(ledger.created[kind], `ledger.created.${kind}`, { requireProviderId: true });
+    assertResourceShape(ledger.created[kind], `ledger.created.${kind}`, {
+      requireProviderId: true,
+      requireCompleteIdentity: true,
+      requireTransactionOwnership: true,
+    });
   }
   if (!Array.isArray(ledger.mutations)) throw new Error('ledger.mutations must be an array');
   if (ledger.mutations.length > MAX_MUTATIONS) throw new Error(`ledger.mutations exceeds safe limit of ${MAX_MUTATIONS}`);

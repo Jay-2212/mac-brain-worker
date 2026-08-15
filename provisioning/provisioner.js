@@ -46,7 +46,7 @@ function findNamed(resources, name) {
 
 function resourceMatches(current, expected) {
   if (!current || !expected) return false;
-  if (current.kind !== undefined && expected.kind !== undefined && current.kind !== expected.kind) return false;
+  if (current.kind !== expected.kind) return false;
   if (current.name !== expected.name || current.providerId !== expected.providerId) return false;
   if (expected.dimensions !== undefined && current.dimensions !== expected.dimensions) return false;
   if (expected.metric !== undefined && current.metric !== expected.metric) return false;
@@ -746,32 +746,32 @@ function hasMatchingSuccessfulDelete(ledger, kind, owned, action) {
   if (!classification) return false;
   const createIndex = matchingSuccessfulCreateIndex(ledger, kind, owned);
   if (createIndex < 0) return false;
-  return ledger.mutations.some((mutation, mutationIndex) => {
+  const matchingDeletes = ledger.mutations
+    .map((mutation, mutationIndex) => ({ mutation, mutationIndex }))
+    .filter(({ mutation, mutationIndex }) => {
     if (
       mutation.operation !== `delete-${kind}`
-      || mutation.status !== 'succeeded'
-      || mutation.classification !== classification
       || mutationIndex <= createIndex
       || !mutation.resource
       || typeof mutation.resource !== 'object'
       || Array.isArray(mutation.resource)
     ) return false;
-    if (!exactMutationResourceMatches(mutation.resource, owned)) return false;
-    if (classification === 'delete_absent') return true;
-    return ledger.mutations.some((candidate, candidateIndex) => (
-      candidateIndex > createIndex
-      && candidateIndex < mutationIndex
-      && candidate.operation === `delete-${kind}`
-      && candidate.status === 'started'
-      && candidate.classification === 'delete_intent'
-      && exactMutationResourceMatches(candidate.resource, owned)
-    ));
+    return exactMutationResourceMatches(mutation.resource, owned);
   });
+  const latest = matchingDeletes.at(-1);
+  if (!latest || latest.mutation.status !== 'succeeded' || latest.mutation.classification !== classification) return false;
+  if (classification === 'delete_absent') return true;
+  return matchingDeletes.some(({ mutation, mutationIndex }) => (
+    mutationIndex > createIndex
+    && mutationIndex < latest.mutationIndex
+    && mutation.status === 'started'
+    && mutation.classification === 'delete_intent'
+  ));
 }
 
 function hasUnresolvedCreateWithoutOwnership(ledger) {
   return ['vectorize', 'd1', 'worker'].some((kind) => (
-    !ledger.created[kind] && pendingCreateIntent(ledger, kind)
+    pendingCreateIntent(ledger, kind)
   ));
 }
 
@@ -851,6 +851,12 @@ export async function rollback({ ledger, provider, ledgerStore, configPath, cloc
   }
 
   for (const kind of ['vectorize', 'd1', 'worker']) {
+    if (pendingCreateIntent(next, kind)) {
+      next = rollbackAction(next, { resource: kind, state: 'ownership_unproven', reason: 'create result was not durably recorded' }, clock);
+      next = updateLedger(next, { rollback: { ...next.rollback, state: 'blocked' } }, now(clock));
+      await save(ledgerStore, next);
+      return next;
+    }
     if (rollbackCompleted(next, kind)) continue;
     const owned = next.created[kind];
     if (!owned) {

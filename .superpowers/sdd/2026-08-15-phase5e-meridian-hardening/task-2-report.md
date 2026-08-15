@@ -331,8 +331,8 @@ other live provider call was made.
 - Terminal `rolled_back` and `blocked` ledgers with an unresolved D1 create
   intent must record `ownership_unproven` and remain blocked.
 - A signed ledger with successful D1 delete evidence before its matching
-  create must perform fresh exact inspection/deletion and record a new
-  post-create successful delete before completing.
+   create must perform fresh exact inspection/deletion and record a new
+   post-create successful delete before completing.
 
 ### Verification
 
@@ -347,6 +347,61 @@ npm run typecheck
 exit 0
 
 node --check provisioning/ledger.js && node --check provisioning/provisioner.js
+exit 0
+
+git diff --check
+exit 0
+```
+
+## Fix round 6
+
+The three remaining rollback-state findings from `task-2-rereview-5.md` are
+addressed on the requested worktree. No Wrangler, Cloudflare, network, or
+other live provider call was made.
+
+### Fixes
+
+1. Terminal rollback now treats the latest pending or ambiguous create intent
+   as unresolved for every resource kind, even when an older durable resource
+   and delete completion proof exist. The rollback loop checks that state
+   before skipping a completed kind and records bounded
+   `ownership_unproven`/`blocked` evidence.
+2. Durable transaction-owned resources and successful create/delete mutation
+   resources now require complete provider identity. Worker records require a
+   name, transaction ownership, and a 32-hex provider ID; D1 records require a
+   name, provider ID, and transaction ownership; Vectorize records additionally
+   require dimensions and one of the immutable `cosine`, `euclidean`, or
+   `dot-product` metrics. Partial pre-existing and in-flight intent records
+   remain permitted. Malformed provider matches now fail closed on kind as
+   well as identity.
+3. Terminal delete evidence now evaluates the latest matching delete mutation
+   after the matching successful create. Later intents, failures, blocked, or
+   ambiguous outcomes invalidate earlier success; a later successful delete or
+   exact `delete_absent` result can establish completion, and the intentional
+   no-started-intent exact-absence path remains valid.
+
+### Regression coverage
+
+- Worker, D1, and Vectorize ledgers with an older valid completion followed by
+  a pending create intent remain blocked and make no exact cleanup call.
+- Incomplete Vectorize ownership is rejected as invalid ledger state before
+  rollback can record exact absence or call the provider.
+- A later matching D1 delete intent forces fresh exact inspection and cleanup
+  instead of trusting the earlier delete success.
+
+### Verification
+
+```text
+Focused: npm test -- test/provisioner.test.js test/provisioning-ledger.test.js test/wrangler-provider.test.js
+3 files passed, 133 tests passed
+
+Full: npm test
+26 files passed, 368 tests passed
+
+npm run typecheck
+exit 0
+
+node --check provisioning/ledger.js provisioning/provisioner.js
 exit 0
 
 git diff --check

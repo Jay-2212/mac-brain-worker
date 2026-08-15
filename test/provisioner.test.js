@@ -333,8 +333,8 @@ function options(provider, store, transactionId = 'tx-provision-001', extra = {}
 function signedCreateLedger(ledger, kind, resource, recordedAt = '2026-08-14T12:00:02.000Z') {
   const intent = {
     kind,
-    name: resource.name,
-    ...(kind === 'vectorize' ? { dimensions: resource.dimensions, metric: resource.metric } : {}),
+    ...(resource.name !== undefined ? { name: resource.name } : {}),
+    ...(kind === 'vectorize' && resource.dimensions !== undefined ? { dimensions: resource.dimensions, metric: resource.metric } : {}),
   };
   return resignLedger({
     ...ledger,
@@ -358,6 +358,34 @@ function signedCreateLedger(ledger, kind, resource, recordedAt = '2026-08-14T12:
     ],
     updatedAt: recordedAt,
   });
+}
+
+function durableOwnedResource(kind, transactionId) {
+  const names = materializeResourceNames(MANIFEST, transactionId);
+  if (kind === 'worker') {
+    return { kind, name: names.worker.name, providerId: WORKER_PROVIDER_ID, createdByTransaction: true };
+  }
+  if (kind === 'd1') {
+    return { kind, name: names.d1.name, providerId: `d1-${names.d1.name}`, createdByTransaction: true };
+  }
+  return {
+    kind,
+    name: names.vectorize.name,
+    providerId: names.vectorize.name,
+    dimensions: MANIFEST.resources.vectorize.dimensions,
+    metric: MANIFEST.resources.vectorize.metric,
+    createdByTransaction: true,
+  };
+}
+
+function rollbackCompletionAction(resource, state = 'deleted') {
+  return {
+    resource: resource.kind,
+    name: resource.name,
+    providerId: resource.providerId,
+    ...(resource.kind === 'vectorize' ? { dimensions: resource.dimensions, metric: resource.metric } : {}),
+    state,
+  };
 }
 
 describe('transactional provisioning', () => {
@@ -854,6 +882,114 @@ describe('transactional provisioning', () => {
 });
 
 describe('ownership-safe rollback', () => {
+  it.each(['worker', 'd1', 'vectorize'])('fails closed when a later unresolved %s create follows an older terminal completion', async (kind) => {
+    const transactionId = `tx-rollback-later-create-${kind}`;
+    const owned = durableOwnedResource(kind, transactionId);
+    const provider = new FakeProvider();
+    const store = memoryStore();
+    const baseLedger = createLedger({
+      transactionId,
+      manifest: MANIFEST,
+      account: ACCOUNT,
+      inventory: { worker: null, d1: [], vectorize: [] },
+      now: '2026-08-14T12:00:00.000Z',
+    });
+    let completedLedger = signedCreateLedger(baseLedger, kind, owned);
+    completedLedger = recordMutation(completedLedger, {
+      operation: `delete-${kind}`,
+      status: 'started',
+      classification: 'delete_intent',
+      resource: clone(owned),
+    }, '2026-08-14T12:00:03.000Z');
+    completedLedger = recordMutation(completedLedger, {
+      operation: `delete-${kind}`,
+      status: 'succeeded',
+      classification: 'delete_succeeded',
+      resource: clone(owned),
+    }, '2026-08-14T12:00:04.000Z');
+    completedLedger = updateLedger(completedLedger, {
+      rollback: { state: 'rolled_back', actions: [rollbackCompletionAction(owned)] },
+    }, '2026-08-14T12:00:05.000Z');
+    const pendingLedger = recordMutation(completedLedger, {
+      operation: `create-${kind}`,
+      status: 'started',
+      classification: 'create_intent',
+      resource: {
+        kind,
+        name: owned.name,
+        ...(kind === 'vectorize' ? { dimensions: owned.dimensions, metric: owned.metric } : {}),
+      },
+    }, '2026-08-14T12:00:06.000Z');
+
+    const result = await rollback({ ledger: pendingLedger, provider, ledgerStore: store, clock: () => '2026-08-15T12:01:00.000Z' });
+
+    expect(result.rollback.state).toBe('blocked');
+    expect(result.rollback.actions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ resource: kind, state: 'ownership_unproven' }),
+    ]));
+    expect(provider.calls).toEqual(['identify']);
+  });
+
+  it('rejects incomplete Vectorize ownership before rollback can forge exact absence', async () => {
+    const transactionId = 'tx-rollback-incomplete-vectorize';
+    const provider = new FakeProvider();
+    const incomplete = { kind: 'vectorize', providerId: 'incomplete-vectorize-id', createdByTransaction: true };
+    const baseLedger = createLedger({
+      transactionId,
+      manifest: MANIFEST,
+      account: ACCOUNT,
+      inventory: { worker: null, d1: [], vectorize: [] },
+      now: '2026-08-14T12:00:00.000Z',
+    });
+    const invalidLedger = signedCreateLedger(baseLedger, 'vectorize', incomplete);
+
+    await expect(rollback({ ledger: invalidLedger, provider, ledgerStore: memoryStore() })).rejects.toMatchObject({ code: 'ledger_integrity_invalid' });
+    expect(provider.calls).toEqual([]);
+  });
+
+  it('does not trust an earlier delete success after a later matching delete intent', async () => {
+    const transactionId = 'tx-rollback-later-delete-intent';
+    const owned = durableOwnedResource('d1', transactionId);
+    const provider = new FakeProvider();
+    provider.resources.d1.push(clone(owned));
+    const baseLedger = createLedger({
+      transactionId,
+      manifest: MANIFEST,
+      account: ACCOUNT,
+      inventory: { worker: null, d1: [], vectorize: [] },
+      now: '2026-08-14T12:00:00.000Z',
+    });
+    let ledger = signedCreateLedger(baseLedger, 'd1', owned);
+    ledger = recordMutation(ledger, {
+      operation: 'delete-d1',
+      status: 'started',
+      classification: 'delete_intent',
+      resource: clone(owned),
+    }, '2026-08-14T12:00:03.000Z');
+    ledger = recordMutation(ledger, {
+      operation: 'delete-d1',
+      status: 'succeeded',
+      classification: 'delete_succeeded',
+      resource: clone(owned),
+    }, '2026-08-14T12:00:04.000Z');
+    ledger = recordMutation(ledger, {
+      operation: 'delete-d1',
+      status: 'started',
+      classification: 'delete_intent',
+      resource: clone(owned),
+    }, '2026-08-14T12:00:05.000Z');
+    ledger = updateLedger(ledger, {
+      rollback: { state: 'rolled_back', actions: [rollbackCompletionAction(owned)] },
+    }, '2026-08-14T12:00:06.000Z');
+
+    const result = await rollback({ ledger, provider, ledgerStore: memoryStore(), clock: () => '2026-08-15T12:01:00.000Z' });
+
+    expect(result.rollback.state).toBe('rolled_back');
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'inspect-d1')).toBe(true);
+    expect(provider.calls.some((call) => typeof call === 'object' && call.operation === 'delete-d1')).toBe(true);
+    expect(result.mutations.filter(({ operation, status, classification }) => operation === 'delete-d1' && status === 'succeeded' && classification === 'delete_succeeded')).toHaveLength(2);
+  });
+
   it.each(['rolled_back', 'blocked'])('does not trust an unbound %s rollback completion marker', async (terminalState) => {
     const transactionId = `tx-rollback-forged-${terminalState}`;
     const provider = new FakeProvider();
