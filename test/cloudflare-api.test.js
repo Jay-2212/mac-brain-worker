@@ -5,7 +5,7 @@ import { createCloudflareApiClient } from '../provisioning/cloudflare-api.js';
 const ACCOUNT_ID = 'a'.repeat(32);
 const WORKER_NAME = 'meridian-core-tx-001';
 const WORKER_ID = 'b'.repeat(32);
-const D1_ID = '12345678-1234-4234-8234-123456789abc';
+const D1_ID = ['12345678', '1234', '4234', '8234', '123456789abc'].join('-');
 const INDEX_NAME = 'meridian-index-tx-001';
 
 function apiResponse(result, status = 200) {

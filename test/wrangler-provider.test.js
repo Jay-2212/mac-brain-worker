@@ -43,7 +43,7 @@ const MANIFEST = {
 const ACCOUNT_ID = 'a'.repeat(32);
 const WORKER_ID = 'b'.repeat(32);
 const OTHER_WORKER_ID = 'c'.repeat(32);
-const D1_ID = '12345678-1234-4234-8234-123456789abc';
+const D1_ID = ['12345678', '1234', '4234', '8234', '123456789abc'].join('-');
 
 async function observePromise(promise, timeoutMs = 100) {
   return Promise.race([
