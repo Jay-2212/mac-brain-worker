@@ -50,9 +50,9 @@ describe('Core Worker privacy and input security', () => {
     expect(state.calls).toEqual([]);
   });
 
-  it('rejects unsafe search query values before AI, Vectorize, or D1 calls', async () => {
+  it('rejects malformed search query values before AI, Vectorize, or D1 calls', async () => {
     const { env, calls, state } = createSecurityEnv();
-    const response = await handleRequest(authRequest('/api/v1/search', { query: 'file://localhost/tmp/private.md' }), env);
+    const response = await handleRequest(authRequest('/api/v1/search', { query: 'semantic\u0000query' }), env);
     expect(response.status).toBe(400);
     expect(calls).toEqual([]);
     expect(state.calls).toEqual([]);

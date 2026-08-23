@@ -48,18 +48,7 @@ function validateText(value, label, maxLength) {
 }
 
 function validateSearchQuery(value) {
-  const query = validateText(value, 'query', MAX_QUERY_LENGTH);
-  if (
-    query.includes('\\')
-    || query.startsWith('/')
-    || /^[A-Za-z]:[\\/]/.test(query)
-    || /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(query)
-    || query.split('/').some((segment) => segment === '.' || segment === '..')
-    || /(?:^|\s)\/(?:Users|tmp|private|var|etc)(?:\/|\s|$)/i.test(query)
-  ) {
-    throw new CoreError('VALIDATION_ERROR', 'Invalid query.', 400);
-  }
-  return query;
+  return validateText(value, 'query', MAX_QUERY_LENGTH);
 }
 
 export async function embedText(ai, text) {

@@ -144,6 +144,22 @@ describe('Core Worker routes', () => {
     expect(state.sources.get('source-123').active_generation).toBe('generation-a');
   });
 
+  it.each([
+    'https://example.com',
+    '/usr/bin',
+    'C:/docs',
+  ])('accepts semantic query text %j through POST /api/v1/search and its providers', async (query) => {
+    const { env, calls } = createEnv();
+    const response = await handleRequest(new Request('https://core.test/api/v1/search', authorizedInit({ query })), env);
+
+    expect(response.status).toBe(200);
+    expect(await jsonResponse(response)).toEqual({ results: [] });
+    expect(calls).toEqual(expect.arrayContaining([
+      expect.objectContaining({ provider: 'AI', operation: 'run', input: { text: [query] } }),
+      expect.objectContaining({ provider: 'Vectorize', operation: 'query', options: { topK: 10, returnMetadata: 'none' } }),
+    ]));
+  });
+
   it('stages every chunk as pending before the first provider call', async () => {
     let observedPending;
     const { env, state } = createEnv({
