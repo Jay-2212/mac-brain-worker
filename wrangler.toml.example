@@ -1,49 +1,35 @@
-# Template wrangler.toml for self-hosting Meridian.
+# Generic self-hosting template for Meridian Semantic Search Core.
 #
-# This is NOT the maintainer's live deployment config — that's the real
-# wrangler.toml in this repo, which points at already-provisioned Cloudflare
-# resources and is deployment-specific. Copy this file to wrangler.toml (or
-# merge these bindings into your own) and replace every placeholder below
-# with resources you provision in your own Cloudflare account. Do not reuse
-# IDs from someone else's deployment — D1 database IDs and Vectorize index
-# names are account-scoped resource pointers, not shared config.
+# This is the default Core deployment boundary. It has no Telegram bot,
+# Workflow, or personal-account binding. Replace the generic resource names
+# below with D1 and Vectorize resources created in your own Cloudflare account.
+# Replace both database_name and database_id below before a real deploy;
+# the ID placeholder is required by Wrangler for account-backed deployment.
 #
 # Setup order:
-#   1. npx wrangler d1 create <your-db-name>
-#        -> copy the returned database_id into [[d1_databases]] below
-#   2. npx wrangler vectorize create <your-index-name> --dimensions=768 --metric=cosine
-#   3. npx wrangler d1 execute <your-db-name> --remote --file=./schema.sql
-#   4. npx wrangler secret put INGEST_TOKEN
-#      npx wrangler secret put TELEGRAM_BOT_TOKEN
-#      npx wrangler secret put AUTHORIZED_USER_ID
-#      npx wrangler secret put TELEGRAM_WEBHOOK_SECRET   # optional, recommended
-#   5. npx wrangler deploy
-#
-# See README.md for the full self-hosting walkthrough and SECURITY.md for
-# the Telegram webhook secret setup.
+#   1. Create a D1 database, then replace both database_name and
+#      database_id with that database's name and ID.
+#   2. Create a Vectorize index with 768 dimensions and cosine metric.
+#   3. Apply schema.sql and the ordered migrations to the D1 database.
+#   4. Set the Core bearer secret:
+#        npx wrangler secret put MERIDIAN_CORE_TOKEN
+#   5. Run npm run dry-run, then deploy after reviewing the resolved resources.
 
-name = "your-worker-name"
-main = "src/index.js"
-compatibility_date = "2025-05-26"
+name = "meridian-core"
+main = "src/core/worker.js"
+compatibility_date = "2026-08-14"
 
-# INGEST_TOKEN, TELEGRAM_BOT_TOKEN, AUTHORIZED_USER_ID, and
-# TELEGRAM_WEBHOOK_SECRET are set as secrets, not vars:
-# `npx wrangler secret put <NAME>` (see README.md). Never put real values in
-# this file.
+[secrets]
+required = ["MERIDIAN_CORE_TOKEN"]
 
 [ai]
 binding = "AI"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "your-db-name"
+database_name = "meridian-core-db"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
 [[vectorize]]
 binding = "VECTOR_INDEX"
-index_name = "your-vectorize-index-name"
-
-[[workflows]]
-name = "brain-query-workflow"
-binding = "BRAIN_WORKFLOW"
-class_name = "BrainQueryWorkflow"
+index_name = "meridian-core-index"

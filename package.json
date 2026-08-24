@@ -2,7 +2,7 @@
   "name": "meridian",
   "version": "1.0.0",
   "private": true,
-  "description": "Self-hosted personal RAG backend on Cloudflare Workers (D1 + Vectorize + Workers AI + Telegram).",
+  "description": "Optional self-hosted Meridian semantic index on Cloudflare Workers (D1 + Vectorize + Workers AI).",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -11,10 +11,14 @@
   "scripts": {
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "node --check src/index.js && node --check src/handlers.js && node --check scripts/live-smoke.mjs",
+    "typecheck": "node --check src/core/*.js && node --check src/indexer/*.js && node --check src/index.js && node --check src/handlers.js && node --check scripts/*.mjs",
     "dry-run": "wrangler deploy --dry-run --outdir=dist",
+    "indexer": "node scripts/indexer.mjs",
+    "core-artifact": "node scripts/core-artifact.mjs",
+    "dry-run:core-artifact": "node scripts/candidate-dry-run.mjs",
     "dev": "wrangler dev",
-    "smoke:live": "node scripts/live-smoke.mjs"
+    "smoke:live": "node scripts/live-smoke.mjs",
+    "provision": "node scripts/provision.mjs"
   },
   "devDependencies": {
     "vitest": "4.1.10",

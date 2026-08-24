@@ -1,23 +1,24 @@
-name = "mac-brain-worker"
-main = "src/index.js"
-compatibility_date = "2025-05-26"
+# Default public deployment: optional Meridian Semantic Search Core.
+# Resource names and the D1 ID below are generic placeholders with no account-
+# specific data. Replace both database_name and database_id with resources in
+# the deploying account before a real deploy.
 
-# INGEST_TOKEN, TELEGRAM_BOT_TOKEN, and AUTHORIZED_USER_ID are set as secrets,
-# not vars: `npx wrangler secret put INGEST_TOKEN` (see README).
+name = "meridian-core"
+main = "src/core/worker.js"
+compatibility_date = "2026-08-14"
+
+# Set with: npx wrangler secret put MERIDIAN_CORE_TOKEN
+[secrets]
+required = ["MERIDIAN_CORE_TOKEN"]
 
 [ai]
 binding = "AI"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "mac-brain-db"
-database_id = "0df7dab9-233c-4615-adbc-481cf9a0ba2c"
+database_name = "meridian-core-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
 [[vectorize]]
 binding = "VECTOR_INDEX"
-index_name = "mac-brain-index"
-
-[[workflows]]
-name = "brain-query-workflow"
-binding = "BRAIN_WORKFLOW"
-class_name = "BrainQueryWorkflow"
+index_name = "meridian-core-index"

@@ -11,3 +11,4 @@ scratch/
 sync-input.json
 sync-output.json
 coverage/
+.meridian-phase5b-*/
